@@ -131,6 +131,8 @@ q = st2.best_query()
 check(q["action"] == "best" and q["circuitAlt"] == "Nurburgring (Nordschleife 24h 2025)" and q["car"] == st2.car, "AMS2 status -> circuit best query")
 check(st2.key() == ("AMS2", st2.circuit, st2.car) and games.Status().key() is None, "status key only on track")
 check(games.fmt_delta(0.675) == "+0.675" and games.fmt_delta(-0.3114) == "−0.311" and games.fmt_delta(-61.2) == "−61.200", "lap gap format")
+check(games.grade_for(239.24, 234.55) == "D2" and games.grade_for(234.0, 234.55) == "D1" and games.grade_for(236.9, 234.55) == "D2", "grade from reference lap")
+check(games.grade_for(240.0, None) == "" and games.grade_for(0, 234.55) == "", "no grade without reference")
 from laplogger import theme  # noqa: E402
 
 check(any(f.endswith(".ttf") for f in os.listdir(theme.asset_dir("fonts"))), "number font bundled")

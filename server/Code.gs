@@ -5,7 +5,10 @@
  * - 오모빌2 기록: 별도 파일(AMS2_FILE_ID)의 '오모빌2' 탭
  * - 더 빠른 기록일 때만 그 줄 전체(랩타임 + 세팅)를 바꿈
  * - '이름 바꾸기' 탭: 게임 속 서킷/차량 이름 → 시트 이름 연결
- * - '등급기준' 탭: 서킷 + 클래스별 기준 랩타임 (100% = D1, 101% = D2 …)
+ * - LMU 등급: 공개 'LMU laptimes spreadsheet'(REF_CSV_URL)의 ~100% 랩을 실시간으로 읽어 기준으로 씀 (100% = D1, 101% = D2 …)
+ *   서킷 이름이 안 맞으면 '이름 바꾸기' 탭에 종류 '기준 서킷' 줄이 생기니 오른쪽 칸에 기준 시트의 서킷 이름을 적으면 됨
+ * - '등급기준' 탭: 서킷 + 클래스별 기준 랩타임. 오모빌2, 그리고 LMU 기준 시트를 못 읽거나 서킷을 못 찾을 때 씀
+ * - 처음 한 번: 편집기에서 testRefSheet 를 실행해 외부 주소 읽기 권한을 허용
  *
  * 배포: 저장 → [배포] → [배포 관리] → 연필 → 버전 '새 버전' → [배포]  (웹 앱 / 실행: 나 / 액세스: 모든 사용자)
  */
@@ -13,6 +16,10 @@ const SECRET = '__SECRET__';
 const AMS2_FILE_ID = '1IQQxOaHezNY6dgQAea2slIuzn-ag1iqn21VS4Sk3Pdg';
 const ALIAS_SHEET = '이름 바꾸기';
 const GRADE_SHEET = '등급기준';
+// LMU 기준 랩 (Ohne Speed 의 LMU laptimes spreadsheet, Laptimes 탭) — 공개 시트라 비밀값 아님
+const REF_CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vTN03UvJDm99byA6vQPZHKOCYVvfxLu1zkJAzdaKyROykzEKY2-Xl1rl1q5znZEf36m88dxMKsY2eaO/pub?gid=1766901750&single=true&output=csv';
+const REF_CACHE_SECONDS = 600;
+const REF_ALIAS_KIND = '기준 서킷';
 
 function doGet(e) { return handle_(e.parameter || {}); }
 function doPost(e) {
@@ -132,7 +139,24 @@ function fmtLap_(sec) {
   return m + ':' + (s < 10 ? '0' : '') + s + '.' + ('00' + r).slice(-3);
 }
 
-function grade_(game, circuit, cls, sec) {
+function gradeFrom_(sec, ref) {
+  return 'D' + Math.max(1, Math.floor((sec / ref - 1) * 100 + 1e-9) + 1);
+}
+
+/** 등급: LMU 는 기준 시트(실시간) 먼저, 없으면 '등급기준' 탭. names = 이 서킷을 부르는 이름들, classes = 클래스 후보 */
+function grade_(game, names, classes, sec) {
+  if (game === 'LMU') {
+    try {
+      const ref = liveRef_(names, classes);
+      if (ref) return gradeFrom_(sec, ref);
+    } catch (e) {
+      console.warn('기준 시트 읽기 실패: ' + e);
+    }
+  }
+  return tabGrade_(game, names[names.length - 1], classes[classes.length - 1], sec);
+}
+
+function tabGrade_(game, circuit, cls, sec) {
   const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(GRADE_SHEET);
   if (!sh || sh.getLastRow() < 2) return '';
   const rows = sh.getRange(2, 1, sh.getLastRow() - 1, 4).getValues();
@@ -143,9 +167,106 @@ function grade_(game, circuit, cls, sec) {
     if (norm_(r[1]) !== nc || norm_(r[2]) !== nk) continue;
     const ref = toSec_(r[3]);
     if (!ref) return '';
-    return 'D' + Math.max(1, Math.floor((sec / ref - 1) * 100 + 1e-9) + 1);
+    return gradeFrom_(sec, ref);
   }
   return '';
+}
+
+/* ---------- LMU 기준 시트 (실시간) ---------- */
+
+/** 게임/시트의 클래스 이름 → 기준 시트 클래스 (LMGT3, LMH, LMP3, LMP2WEC, LMP2ELMS, GTE, NASCAR) */
+function refClass_(s) {
+  const u = String(s || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+  if (!u) return '';
+  if (u.indexOf('ELMS') >= 0) return 'LMP2ELMS';
+  if (u.indexOf('LMP2') >= 0) return 'LMP2WEC';
+  if (u.indexOf('LMP3') >= 0) return 'LMP3';
+  if (u.indexOf('NASCAR') >= 0) return 'NASCAR';
+  if (u.indexOf('GTE') >= 0) return 'GTE';
+  if (u.indexOf('GT3') >= 0) return 'LMGT3';
+  if (u.indexOf('HYPER') >= 0 || u === 'LMH' || u === 'LMDH' || u === 'HY') return 'LMH';
+  return u;
+}
+
+/** CSV → [{track, cls, ref(초)}]. 'Track' 과 '~100%' 가 있는 줄을 머리줄로 보고 그 아래 줄들을 읽음 */
+function parseRefCsv_(rows) {
+  const out = [];
+  let tIdx = -1, pIdx = -1, title = '';
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i].map(function (c) { return String(c == null ? '' : c).trim(); });
+    const t = r.indexOf('Track'), p = r.indexOf('~100%');
+    if (t >= 0 && p >= 0) {
+      tIdx = t; pIdx = p; title = '';
+      for (let j = i - 1; j >= Math.max(0, i - 4) && !title; j--) {
+        rows[j].forEach(function (c) {
+          const v = String(c || '').trim();
+          if (!title && /^[A-Z0-9](?: [A-Z0-9])+(?:\s+[A-Z0-9](?: [A-Z0-9])*)*$/.test(v)) title = v.replace(/\s+/g, '');
+        });
+      }
+      continue;
+    }
+    if (tIdx < 0 || !r[tIdx]) continue;
+    const ref = toSec_(r[pIdx]);
+    if (!ref) continue;
+    const track = r[tIdx];
+    const key = tIdx > 0 ? r[tIdx - 1] : '';
+    const cls = key.indexOf(track) === 0 && key.length > track.length ? key.slice(track.length) : title;
+    out.push({ track: track, cls: refClass_(cls), ref: ref });
+  }
+  return out;
+}
+
+function refTable_() {
+  const cache = CacheService.getScriptCache();
+  const hit = cache.get('refTable');
+  if (hit) return JSON.parse(hit);
+  const res = UrlFetchApp.fetch(REF_CSV_URL, { muteHttpExceptions: true, followRedirects: true });
+  if (res.getResponseCode() !== 200) throw new Error('기준 시트 응답 ' + res.getResponseCode());
+  const table = parseRefCsv_(Utilities.parseCsv(res.getContentText('UTF-8')));
+  if (!table.length) throw new Error('기준 시트에서 랩타임을 찾지 못함');
+  try { cache.put('refTable', JSON.stringify(table), REF_CACHE_SECONDS); } catch (e) {}
+  return table;
+}
+
+/** 이 서킷 + 클래스의 ~100% 랩(초). 서킷을 못 찾으면 '이름 바꾸기' 탭에 빈 줄을 남겨 연결을 부탁함 */
+function liveRef_(names, classes) {
+  const table = refTable_();
+  const cls = classes.map(refClass_).filter(Boolean);
+  if (!cls.length) return null;
+  const alias = aliases_('LMU', REF_ALIAS_KIND);
+  const tracks = table.map(function (x) { return x.track; });
+  const track = matchName_(names, tracks, alias);
+  if (!track) {
+    noteMissingRef_(names[0]);
+    return null;
+  }
+  for (let c = 0; c < cls.length; c++) {
+    for (let i = 0; i < table.length; i++) {
+      if (table[i].track === track && table[i].cls === cls[c]) return table[i].ref;
+    }
+  }
+  return null;
+}
+
+function noteMissingRef_(name) {
+  if (!name) return;
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(ALIAS_SHEET);
+  if (!sh) return;
+  const n = sh.getLastRow();
+  const rows = n >= 2 ? sh.getRange(2, 1, n - 1, 3).getDisplayValues() : [];
+  const nn = norm_(name);
+  if (rows.some(function (r) { return r[1] === REF_ALIAS_KIND && norm_(r[2]) === nn; })) return;
+  sh.appendRow(['LMU', REF_ALIAS_KIND, name, '']);
+}
+
+/** 편집기에서 한 번 실행: 외부 주소 읽기 권한 허용 + 기준 시트를 잘 읽는지 확인 */
+function testRefSheet() {
+  CacheService.getScriptCache().remove('refTable');
+  const table = refTable_();
+  const byCls = {};
+  table.forEach(function (x) { byCls[x.cls] = (byCls[x.cls] || 0) + 1; });
+  console.log('기준 랩 ' + table.length + '개: ' + JSON.stringify(byCls));
+  console.log('예) Circuit de la Sarthe / LMGT3 ~100% = ' + fmtLap_(liveRef_(['Circuit de la Sarthe'], ['GT3'])));
 }
 
 /* ---------- 표 구조 ---------- */
@@ -206,8 +327,17 @@ function best_(p) {
   const r = findRow_(rows, k.circuit, k.car);
   const cL = L.col('베스트랩'), cG = L.col('등급'), cT = L.col('기록일시');
   const best = r ? toSec_(r.values[cL]) : null;
+  // LMU: 기준 시트의 ~100% 랩을 같이 보내 앱이 세션 베스트 등급도 바로 계산하게 함
+  let ref = null;
+  if (k.game === 'LMU') {
+    try {
+      ref = liveRef_([p.circuit, p.circuitAlt, k.circuit].filter(Boolean), [p.cls, r ? r.cls : ''].filter(Boolean));
+    } catch (e) {
+      console.warn('기준 시트 읽기 실패: ' + e);
+    }
+  }
   return {
-    ok: true, circuit: k.circuit, car: k.car, cls: r ? r.cls : '', best: best,
+    ok: true, circuit: k.circuit, car: k.car, cls: r ? r.cls : '', best: best, ref: ref,
     grade: r && cG >= 0 ? r.disp[cG] : '', time: r && cT >= 0 ? r.disp[cT] : ''
   };
 }
@@ -260,7 +390,7 @@ function record_(p) {
     if (!h || h === '서킷' || h === '클래스' || h === '차량') { values.push(null); continue; }
     let v;
     if (h === '베스트랩') v = fmtLap_(sec);
-    else if (h === '등급') v = grade_(k.game, k.circuit, cls, sec);
+    else if (h === '등급') v = grade_(k.game, [p.circuit, p.circuitAlt, k.circuit].filter(Boolean), [p.cls, cls].filter(Boolean), sec);
     else if (h === '기록일시') v = p.time || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm');
     else if (h === '세션') v = p.session || '';
     else {

@@ -397,6 +397,15 @@ def fmt_delta(sec: float) -> str:
     return f"{sign}{abs(ms) // 1000}.{abs(ms) % 1000:03d}"
 
 
+def grade_for(sec: float | None, ref: float | None) -> str:
+    """Grade against a ~100% reference lap: 100% -> D1, 101% -> D2 … (same rule as the sheet)."""
+    if not sec or not ref or sec <= 0 or ref <= 0:
+        return ""
+    import math
+
+    return f"D{max(1, math.floor((sec / ref - 1) * 100 + 1e-9) + 1)}"
+
+
 if __name__ == "__main__":  # quick console check
     logging.basicConfig(level=logging.INFO)
     w = GameWatcher()

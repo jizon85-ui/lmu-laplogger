@@ -13,7 +13,7 @@ from tkinter import messagebox, ttk
 
 from . import config as cfg
 from . import sound
-from .games import GameWatcher, fmt_delta, fmt_lap
+from .games import GameWatcher, fmt_delta, fmt_lap, grade_for
 from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, card_image, load_fonts, num_family
 from .sheets import SheetError, Uploader, call
 
@@ -91,26 +91,24 @@ class BestCard(Card):
         self.lap = self.create_text(16, 64, anchor="w", text="-:--.---", fill=INK, font=(num_font, 40, "bold"))
         self.note = self.create_text(18, 112, anchor="w", text="", fill=INK, font=(UI, 9))
         self.badge_bg = self.create_rectangle(0, 0, 0, 0, fill=INK, outline=INK, state="hidden")
-        self.badge = self.create_text(0, 18, anchor="e", text="", fill=SKY, font=(UI, 9, "bold"))
-
-    def layout(self, w, h):
-        self.coords(self.badge, w - 24, 18)
-        self._badge_box()
+        self.badge = self.create_text(0, 68, anchor="w", text="", fill=SKY, font=(UI, 10, "bold"))
 
     def _badge_box(self):
         if not self.itemcget(self.badge, "text"):
             self.itemconfigure(self.badge_bg, state="hidden")
             return
+        self.coords(self.badge, self.bbox(self.lap)[2] + 20, 68)
         x1, y1, x2, y2 = self.bbox(self.badge)
         self.coords(self.badge_bg, x1 - 8, y1 - 2, x2 + 8, y2 + 2)
         self.itemconfigure(self.badge_bg, state="normal")
         self.tag_raise(self.badge)
 
     def show(self, lap: str, note: str, grade: str):
+        lap_changed = self.itemcget(self.lap, "text") != lap
         self.set(self.lap, text=lap)
         self.set(self.note, text=note)
         badge = f"{grade} 등급" if grade else ""
-        if self.itemcget(self.badge, "text") != badge:
+        if lap_changed or self.itemcget(self.badge, "text") != badge:
             self.itemconfigure(self.badge, text=badge)
             self._badge_box()
 
@@ -120,6 +118,8 @@ class SessionCard(Card):
         super().__init__(parent, height=86, fill=CARD)
         self.label = self.create_text(18, 22, anchor="w", text="이번 세션 베스트", fill=MUTED, font=(UI, 9))
         self.lap = self.create_text(16, 54, anchor="w", text="-:--.---", fill=FG, font=(num_font, 25, "bold"))
+        self.badge_bg = self.create_rectangle(0, 0, 0, 0, fill=SKY, outline=SKY, state="hidden")
+        self.badge = self.create_text(0, 54, anchor="w", text="", fill=INK, font=(UI, 9, "bold"))
         self.delta = self.create_text(0, 40, anchor="e", text="", fill=AMBER, font=(num_font, 15, "bold"))
         self.caption = self.create_text(0, 64, anchor="e", text="", fill=MUTED, font=(UI, 9))
 
@@ -127,10 +127,23 @@ class SessionCard(Card):
         self.coords(self.delta, w - 18, 38)
         self.coords(self.caption, w - 18, 62)
 
-    def show(self, lap: str, delta: str, caption: str, color: str):
+    def show(self, lap: str, delta: str, caption: str, color: str, grade: str = ""):
+        lap_changed = self.itemcget(self.lap, "text") != lap
         self.set(self.lap, text=lap)
         self.set(self.delta, text=delta, fill=color)
         self.set(self.caption, text=caption)
+        badge = f"{grade} 등급" if grade else ""
+        if lap_changed or self.itemcget(self.badge, "text") != badge:
+            self.itemconfigure(self.badge, text=badge)
+            if badge:
+                x2 = self.bbox(self.lap)[2]
+                self.coords(self.badge, x2 + 18, 56)
+                bx1, by1, bx2, by2 = self.bbox(self.badge)
+                self.coords(self.badge_bg, bx1 - 8, by1 - 2, bx2 + 8, by2 + 2)
+                self.itemconfigure(self.badge_bg, state="normal")
+                self.tag_raise(self.badge)
+            else:
+                self.itemconfigure(self.badge_bg, state="hidden")
 
 
 class App:
@@ -326,13 +339,18 @@ class App:
             self.best = {"state": "ok", "best": float(res["best"]), "grade": res.get("grade") or "", "time": res.get("time") or ""}
         else:
             self.best = {"state": "none"}
+        self.best["ref"] = float(res["ref"]) if res and res.get("ref") else None
         self._render()
 
     def _set_best_from_sheet(self, item, lap, grade, when):
         key = (item.get("game"), item.get("circuit"), item.get("car"))
         if key != self.best_key or not lap:
             return
-        self.best = {"state": "ok", "best": float(lap), "grade": grade or "", "time": when or ""}
+        self.best = {"state": "ok", "best": float(lap), "grade": grade or "", "time": when or "", "ref": self.best.get("ref")}
+
+    def _grade(self, sec, stored: str = "") -> str:
+        """Grade from the live reference lap (LMU) or, failing that, what the sheet stored."""
+        return grade_for(sec, self.best.get("ref")) or stored
 
     def _best_lap(self):
         return self.best.get("best") if self.best.get("state") == "ok" else None
@@ -375,21 +393,22 @@ class App:
             "error": "시트에서 불러오지 못했어요",
         }
         if b.get("state") == "ok":
-            self.best_card.show(fmt_lap(b["best"]), f"{b['time']} 기록" if b.get("time") else "", b.get("grade", ""))
+            self.best_card.show(fmt_lap(b["best"]), f"{b['time']} 기록" if b.get("time") else "", self._grade(b["best"], b.get("grade", "")))
         else:
             self.best_card.show("-:--.---", notes.get(b.get("state"), ""), "")
 
         sb, best = st.session_best, self._best_lap()
+        g = self._grade(sb) if sb > 0 else ""
         if sb > 0 and best:
             gap = sb - best
             if gap < -0.0005:
-                self.session_card.show(fmt_lap(sb), fmt_delta(gap), "새 기록!", SKY)
+                self.session_card.show(fmt_lap(sb), fmt_delta(gap), "새 기록!", SKY, g)
             else:
-                self.session_card.show(fmt_lap(sb), fmt_delta(gap), "베스트까지", AMBER)
+                self.session_card.show(fmt_lap(sb), fmt_delta(gap), "베스트까지", AMBER, g)
         elif sb > 0 and b.get("state") == "none":
-            self.session_card.show(fmt_lap(sb), "첫 기록", "시트에 새로 올라가요", SKY)
+            self.session_card.show(fmt_lap(sb), "첫 기록", "시트에 새로 올라가요", SKY, g)
         else:
-            self.session_card.show(fmt_lap(sb) if sb > 0 else "-:--.---", "", "", MUTED)
+            self.session_card.show(fmt_lap(sb) if sb > 0 else "-:--.---", "", "", MUTED, g)
 
     def _new_lap(self, rec):
         best = self._best_lap() if (rec.game, rec.circuit, rec.car) == self.best_key else None
@@ -397,7 +416,8 @@ class App:
         if best:
             gap = rec.lap - best
             right = (fmt_delta(gap), "good" if gap < 0 else "warn")
-        self.add_log("세션 베스트 ", (fmt_lap(rec.lap), "hl"), right=right)
+        g = self._grade(rec.lap) if (rec.game, rec.circuit, rec.car) == self.best_key else ""
+        self.add_log("세션 베스트 ", (fmt_lap(rec.lap), "hl"), (f"  {g}", "muted") if g else "", right=right)
         if not self.config.url:
             self.add_log(("구글시트가 연결되지 않아 기록을 보관만 해요 (설정에서 연결)", "muted"))
         self.uploader.add(rec.payload())
@@ -411,9 +431,11 @@ class App:
         if res.get("updated"):
             prev = res.get("prev")
             if prev:
-                self.add_log("시트 저장 ", (f"{fmt_lap(prev)} → {lap}", "hl"), right=(fmt_delta(item["lap"] - prev), "good"))
+                self.add_log("시트 저장 ", (f"{fmt_lap(prev)} → {lap}", "hl"), (f"  {res['grade']}", "muted") if res.get("grade") else "",
+                             right=(fmt_delta(item["lap"] - prev), "good"))
             else:
-                self.add_log("시트 저장 ", (lap, "hl"), " · 첫 기록", right=("NEW", "good"))
+                self.add_log("시트 저장 ", (lap, "hl"), " · 첫 기록", (f"  {res['grade']}", "muted") if res.get("grade") else "",
+                             right=("NEW", "good"))
             if res.get("newCar"):
                 self.add_log((f"새 차량 탭을 만들었어요: {res.get('car')}", "muted"))
             self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
