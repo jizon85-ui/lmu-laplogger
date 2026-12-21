@@ -312,7 +312,7 @@ class SettingsDialog:
 
         self.v_msg = tk.StringVar(value="")
         self.msg = tk.Label(top, textvariable=self.v_msg, bg=BG, fg=MUTED, font=font, anchor="w", justify="left", wraplength=460)
-        self.msg.grid(row=7, column=0, columnspan=2, sticky="we", pady=(10, 4))
+        self.msg.grid(row=8, column=0, columnspan=2, sticky="we", pady=(10, 4))
 
         btns = tk.Frame(top, bg=BG)
         btns.grid(row=9, column=0, columnspan=2, sticky="e", pady=(6, 0))
