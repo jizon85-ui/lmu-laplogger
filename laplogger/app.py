@@ -309,16 +309,21 @@ class App:
             self.root.after(200, self._tick)
 
     # ------------------------------------------------------------ circuit best
-    def _fetch_best(self, st):
+    REF_RETRY = 60.0  # seconds between quiet re-asks while the grade reference is missing
+
+    def _fetch_best(self, st, quiet: bool = False):
+        """Ask the sheet for this circuit + car's record. quiet: keep showing the current value meanwhile."""
         key = st.key()
         self.best_key = key
+        self._best_asked = time.monotonic()
         if key is None:
             self.best = {"state": "idle"}
             return
         if not self.config.url:
             self.best = {"state": "nourl"}
             return
-        self.best = {"state": "loading"}
+        if not quiet:
+            self.best = {"state": "loading"}
         url, secret, query = self.config.url, self.config.secret, st.best_query()
 
         def work():
@@ -361,6 +366,9 @@ class App:
         self.status = st
         if st.key() != self.best_key:
             self._fetch_best(st)
+        elif (st.game == "LMU" and self.best.get("state") in ("ok", "none") and not self.best.get("ref")
+              and time.monotonic() - getattr(self, "_best_asked", 0) > self.REF_RETRY):
+            self._fetch_best(st, quiet=True)  # e.g. the circuit was just linked in the sheet
         self._render()
 
     def _render(self):

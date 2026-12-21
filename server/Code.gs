@@ -235,7 +235,7 @@ function liveRef_(names, classes) {
   if (!cls.length) return null;
   const alias = aliases_('LMU', REF_ALIAS_KIND);
   const tracks = table.map(function (x) { return x.track; });
-  const track = matchName_(names, tracks, alias);
+  const track = matchName_(names, tracks, alias) || guessRefTrack_(names, tracks);
   if (!track) {
     noteMissingRef_(names[0]);
     return null;
@@ -243,6 +243,50 @@ function liveRef_(names, classes) {
   for (let c = 0; c < cls.length; c++) {
     for (let i = 0; i < table.length; i++) {
       if (table[i].track === track && table[i].cls === cls[c]) return table[i].ref;
+    }
+  }
+  return null;
+}
+
+/** 게임 속 서킷 이름 → 기준 시트 이름 추측. 'Fuji Speedway' → 'Fuji (chicane)', 'Bahrain International Circuit' → 'Bahrain (wec)' */
+const REF_TRACK_WORDS = {
+  circuitdelasarthe: ['sarthe', 'lemans'], cota: ['cota', 'americas'], imola: ['imola', 'enzoedino'],
+  interlagos: ['interlagos', 'carlospace', 'saopaulo'], portimao: ['portimao', 'algarve'], qatar: ['qatar', 'lusail'],
+  spa: ['spa', 'francorchamps'], paulricard: ['paulricard', 'castellet'], barcelona: ['barcelona', 'catalunya'],
+  watkinsglen: ['watkinsglen', 'watkins'], lagunaseca: ['lagunaseca', 'laguna'], roadatlanta: ['roadatlanta', 'atlanta'],
+  silverstone: ['silverstone'], sebring: ['sebring'], monza: ['monza'], fuji: ['fuji'], bahrain: ['bahrain'],
+  daytona: ['daytona'], indianapolis: ['indianapolis', 'indy'], longbeach: ['longbeach']
+};
+const REF_LAYOUT_WORDS = { straight: ['straight', 'mulsanne', 'nochicane'], curvagrande: ['curvagrande'] };
+const REF_DEFAULT_LAYOUTS = ['', 'wec', 'gp', 'chicane'];
+
+function guessRefTrack_(names, tracks) {
+  const groups = {};
+  tracks.forEach(function (t) {
+    const m = String(t).match(/^(.*?)\s*(?:\((.*)\))?$/);
+    const base = norm_(m[1]), layout = norm_(m[2] || '');
+    (groups[base] = groups[base] || {})[layout] = t;
+  });
+  for (let i = 0; i < names.length; i++) {
+    const n = norm_(names[i]);
+    if (!n) continue;
+    // 가장 길게 맞는 단어의 서킷 ('carlospace' 안의 'spa' 보다 'carlospace' 가 이김)
+    let pick = null, len = 0, tie = false;
+    Object.keys(groups).forEach(function (b) {
+      (REF_TRACK_WORDS[b] || [b]).forEach(function (w) {
+        if (n.indexOf(w) < 0) return;
+        if (w.length > len) { pick = b; len = w.length; tie = false; } else if (w.length === len && b !== pick) tie = true;
+      });
+    });
+    if (!pick || tie) continue;
+    const layouts = groups[pick];
+    // 이름에 레이아웃 단어가 있으면 그 레이아웃 (가장 긴 단어부터: 'v2short' 가 'short' 보다 먼저)
+    const named = Object.keys(layouts).filter(function (l) {
+      return l && (REF_LAYOUT_WORDS[l] || [l]).some(function (w) { return n.indexOf(w) >= 0; });
+    }).sort(function (a, b) { return b.length - a.length; });
+    if (named.length) return layouts[named[0]];
+    for (let d = 0; d < REF_DEFAULT_LAYOUTS.length; d++) {
+      if (layouts[REF_DEFAULT_LAYOUTS[d]]) return layouts[REF_DEFAULT_LAYOUTS[d]];
     }
   }
   return null;
@@ -257,6 +301,24 @@ function noteMissingRef_(name) {
   const nn = norm_(name);
   if (rows.some(function (r) { return r[1] === REF_ALIAS_KIND && norm_(r[2]) === nn; })) return;
   sh.appendRow(['LMU', REF_ALIAS_KIND, name, '']);
+}
+
+/** 편집기에서 실행: LMU 탭의 모든 기록 등급을 기준 시트로 다시 매김 (기준을 못 찾은 줄은 그대로) */
+function regradeLmu() {
+  const sh = targetSheet_('LMU');
+  const L = layout_(sh);
+  const cL = L.col('베스트랩'), cG = L.col('등급');
+  if (cG < 0) return;
+  let n = 0;
+  readRows_(sh, L).forEach(function (r) {
+    const sec = toSec_(r.values[cL]);
+    if (!sec || !r.car) return;
+    const ref = liveRef_([r.circuit], [r.cls]);
+    if (!ref) return;
+    const g = gradeFrom_(sec, ref);
+    if (g !== r.disp[cG]) { sh.getRange(r.row, cG + 1).setNumberFormat('@').setValue(g); n++; }
+  });
+  console.log('등급을 다시 매긴 줄: ' + n);
 }
 
 /** 편집기에서 한 번 실행: 외부 주소 읽기 권한 허용 + 기준 시트를 잘 읽는지 확인 */

@@ -47,7 +47,8 @@
 - **LMU 등급 기준 시트 (실시간)**: Ohne Speed의 공개 "LMU laptimes spreadsheet" Laptimes 탭. `Code.gs`의 `REF_CSV_URL`(공개 CSV 주소)을 Apps Script가 `UrlFetchApp`으로 읽고 10분 캐시합니다. 내려받아 저장하지 않습니다.
   - 구조: 클래스 블록 7개(LMGT3, LMH, LMP3, LMP2 ELMS, LMP2 WEC, NASCAR, GTE) × 서킷 36개. 머리줄에 `Track`, `~100%` 칸이 있고 `~100%` 랩이 D1 기준입니다.
   - 클래스 연결: `refClass_`가 게임 클래스 이름(GT3, Hyper, LMP2, LMP2_ELMS …)을 위 이름으로 바꿉니다.
-  - 서킷 이름이 안 맞으면 `이름 바꾸기` 탭에 `LMU | 기준 서킷 | 게임 속 이름 | (빈칸)` 줄이 자동으로 생깁니다. 빈칸에 기준 시트 서킷 이름(예: `Bahrain (wec)`)을 적으면 연결됩니다.
+  - 서킷 이름 연결 순서: `이름 바꾸기`의 `기준 서킷` 줄 → 이름 그대로/앞부분 일치 → `guessRefTrack_` 추측(서킷 단어 + 레이아웃 단어, 없으면 기본 레이아웃 `''`/wec/gp/chicane. 예: `Fuji Speedway` → `Fuji (chicane)`).
+  - 그래도 안 맞으면 `이름 바꾸기` 탭에 `LMU | 기준 서킷 | 게임 속 이름 | (빈칸)` 줄이 자동으로 생깁니다. 빈칸에 기준 시트 서킷 이름(예: `Bahrain (wec)`)을 적으면 연결됩니다.
   - 공개 시트 사이트: https://docs.google.com/spreadsheets/d/e/2PACX-1vTN03UvJDm99byA6vQPZHKOCYVvfxLu1zkJAzdaKyROykzEKY2-Xl1rl1q5znZEf36m88dxMKsY2eaO/pubhtml
 - 오모빌2 기록 파일: `server/Code.gs`의 `AMS2_FILE_ID` 파일의 `오모빌2` 탭에 직접 씁니다.
 - Apps Script는 LMU 시트에 붙어 있고 파일이 두 개입니다.
@@ -75,7 +76,7 @@
 - 아이콘: 사용자가 고른 디자인(검은 바탕, 흰 스톱워치, 연두색 체커 무늬)을 `make_icon_image`에서 직접 그립니다. 트레이와 창 아이콘도 이 함수를 쓰고, `assets/icon.ico`도 같은 함수로 만든 것입니다. 아이콘을 바꾸면 ico도 다시 만들어야 합니다.
 
 ## 5. 남은 일
-- [ ] **새 `Code.gs` 붙여 넣기 → 편집기에서 `testRefSheet` 한 번 실행(외부 주소 읽기 권한 허용) → 새 버전으로 재배포.** 이게 안 되면 LMU 등급은 예전 `등급기준` 탭 값으로 나옵니다.
+- [ ] **build-13 Code.gs 다시 붙여 넣고 새 버전 재배포 → 편집기에서 `regradeLmu` 한 번 실행**(기존 LMU 기록 등급을 기준 시트로 다시 매김). 사용자 화면에서 Fuji Speedway(LMP3) 등급이 안 떠서 고친 것.
 - [ ] 실제 LMU 서킷 이름이 기준 시트와 다르면 `이름 바꾸기` 탭의 `기준 서킷` 빈칸 채우기 (자동으로 줄이 생김).
 - [ ] **Apps Script에 새 `server/Code.gs` 붙여 넣고 새 버전으로 재배포** (`best` 응답에 등급/기록일시 추가). 안 하면 서킷 베스트 시간은 나오지만 등급과 날짜가 비어요. 붙여 넣을 때 맨 위 `SECRET` 값은 기존 것을 그대로 두세요.
 - [ ] 새 화면을 실제 윈도우에서 확인 (글꼴 크기, 카드 높이). 리눅스 Xvfb 미리보기로만 확인함.
@@ -98,3 +99,4 @@
 - 2026-12-21 (계정 B) 메인 창을 시안 A 하늘색으로 새로 그림, 서킷 전체 베스트 + 세션 베스트 차이 표시, `best` 응답에 등급/기록일시 추가, exe 이름을 LapLogger.exe로 변경.
 - 2026-12-21 (계정 B) LMU 등급을 공개 기준 시트(실시간)로 계산, 앱에서 랩타임 옆에 등급 배지 표시 (build-11).
 - 2026-12-21 (계정 B) 개인 신기록 소리 5종 추가, 세션 베스트/개인 신기록 소리 따로 선택 (build-12).
+- 2026-12-21 (계정 B) 등급 안 뜨던 문제: 게임 이름 'Fuji Speedway'가 기준 시트 'Fuji (chicane)'과 연결 안 됨 → 서킷 이름 자동 추측 추가, 앱은 기준 랩이 없으면 1분마다 조용히 다시 물어봄, `regradeLmu` 추가 (build-13).
