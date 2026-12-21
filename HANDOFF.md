@@ -4,7 +4,7 @@
 사용자(양병진)는 2026-12-21부터 약 한 달 동안 두 Claude 계정을 사용량에 따라 번갈아 씁니다.
 두 쪽이 같은 내용을 보도록 **작업 기록은 이 파일 하나로 관리합니다.** 아래 "갱신 규칙"을 꼭 지켜 주세요.
 
-마지막 갱신: 2026-12-21 (build-9, 커밋 c7cbabe 기준)
+마지막 갱신: 2026-12-21 (build-10 예정, 메인 창 새 디자인 + 서킷 전체 베스트 + LapLogger.exe 커밋 기준)
 
 ## 1. 무엇을 만드는가
 - 심레이싱 랩타임 자동 기록 앱(윈도우 exe). 대상 게임은 **르망 얼티밋(LMU)** 과 **오토모빌리스타2(AMS2, "오모빌2")** 입니다.
@@ -18,6 +18,7 @@
 - 브랜치는 `main` 하나입니다. 지금까지는 PR 없이 `main`에 바로 푸시했습니다.
 - `main`에 푸시하면 GitHub Actions(`.github/workflows/build.yml`)가 윈도우에서
   테스트(`python tests/test_logic.py`) → PyInstaller 빌드 → 릴리스 `build-N` 게시까지 자동으로 합니다. 약 4분 걸립니다.
+- exe 이름은 **`LapLogger.exe`** 입니다 (예전 `LMU_LapLogger.exe`에서 바꿈). 설정 폴더 `%APPDATA%\LMU_LapLogger`와 자동 실행 레지스트리 이름은 기존 설정이 남도록 **그대로** 둡니다. 자동 실행이 켜져 있으면 앱이 켤 때마다 레지스트리 경로를 지금 exe로 고칩니다.
 - 사용자에게 주는 다운로드 링크: https://github.com/jizon85-ui/lmu-laplogger/releases/latest
 - 사용자 안내 문구: "앱이 켜져 있으면 트레이에서 종료한 뒤 기존 exe 위에 덮어쓰세요. 설정은 그대로 남습니다."
 - 리눅스에서도 `python3 tests/test_logic.py`는 돌아갑니다. 실제 게임 연결은 사용자 PC에서만 확인할 수 있습니다.
@@ -26,13 +27,14 @@
 | 경로 | 내용 |
 |---|---|
 | `run.py` | 진입점 |
-| `laplogger/app.py` | Tk 창, 트레이 아이콘, 설정 창, 아이콘 그리기(`make_icon_image`) |
+| `laplogger/app.py` | Tk 창(카드 UI), 서킷 전체 베스트 불러오기, 트레이 아이콘, 설정 창, 아이콘 그리기(`make_icon_image`) |
+| `laplogger/theme.py` | 메인 창 색, 글꼴 로드, 둥근 카드 그림(PIL) |
 | `laplogger/games.py` | LMU, AMS2 공유 메모리 읽기와 새 베스트랩 판단 |
 | `laplogger/shm.py`, `ams2_data.py`, `vendor/` | 공유 메모리 구조체 (LMU는 pyLMUSharedMemory, MIT) |
 | `laplogger/sheets.py` | Apps Script 웹앱으로 전송, 실패분은 `pending.json`에 보관 후 재전송 |
 | `laplogger/config.py` | 설정 저장, 윈도우 자동 실행 |
 | `laplogger/sound.py` | 신기록 알림음 재생 (`assets/sounds/1~5.wav`) |
-| `assets/icon.ico`, `assets/sounds/` | exe 아이콘, 알림음 파일 (빌드 때 exe 안에 들어감) |
+| `assets/icon.ico`, `assets/sounds/`, `assets/fonts/` | exe 아이콘, 알림음, 숫자 글꼴 Chakra Petch Bold(OFL) (빌드 때 exe 안에 들어감) |
 | `server/Code.gs` | 구글시트 Apps Script 본체 (기록 받기, 이름 매칭, 등급 계산) |
 | `tests/test_logic.py` | 로직 테스트 |
 
@@ -58,9 +60,13 @@
 - 앱을 켠 뒤 처음 읽은 베스트는 기준값으로만 쓰고, 그보다 빠른 랩부터 기록합니다.
 - 차량별 탭의 앞쪽 열 순서: 서킷, 베스트랩, 등급, Bias, TC, TC Cut, TC Slip, ABS, 연료비율. **이 9칸을 틀 고정**하고 나머지 세팅은 좌우로 스크롤합니다. Bias는 "49.0 : 51.0" 형식입니다.
 - 신기록 알림음: 5종 wav(1 소프트벨 두 음, 2 글래스 터치, 3 소프트 코드, 4 트리플 업, 5 탭 앤 핑). **기본은 1번**, 설정 창에서 바꾸고 "들어보기"로 확인합니다. 끄는 체크박스도 있습니다.
+- 메인 창 디자인: 시안 A "피트월" 하늘색 버전으로 확정. 검정 바탕(#0f1112), 하늘색 카드(#5CC8FF)에 체커 무늬, 숫자는 Chakra Petch. 시안: https://claude.ai/artifact/1CrtgZx7mLvMNj57LpAkJe (A2 보드).
+- 서킷에 들어가면 맨 위 하늘색 카드에 **서킷 전체 베스트**(시트에 저장된 그 서킷 + 지금 차량의 최고 기록, 등급, 기록일시)를, 그 아래에 이번 세션 베스트와 차이(+0.675 / −0.311)를 보여 줍니다. 앱은 서킷이나 차량이 바뀔 때 `action: best`로 한 번 묻고, 시트에 저장되면 그 값으로 바꿉니다.
 - 아이콘: 사용자가 고른 디자인(검은 바탕, 흰 스톱워치, 연두색 체커 무늬)을 `make_icon_image`에서 직접 그립니다. 트레이와 창 아이콘도 이 함수를 쓰고, `assets/icon.ico`도 같은 함수로 만든 것입니다. 아이콘을 바꾸면 ico도 다시 만들어야 합니다.
 
 ## 5. 남은 일
+- [ ] **Apps Script에 새 `server/Code.gs` 붙여 넣고 새 버전으로 재배포** (`best` 응답에 등급/기록일시 추가). 안 하면 서킷 베스트 시간은 나오지만 등급과 날짜가 비어요. 붙여 넣을 때 맨 위 `SECRET` 값은 기존 것을 그대로 두세요.
+- [ ] 새 화면을 실제 윈도우에서 확인 (글꼴 크기, 카드 높이). 리눅스 Xvfb 미리보기로만 확인함.
 - [ ] 실제 게임으로 기록이 시트에 제대로 올라가는지 확인 (사용자가 집 PC에서 해 볼 예정). LMU 세팅 값 이름이 실제와 다르면 일부 칸이 빌 수 있습니다.
 - [ ] Apps Script의 최신 `차량탭.gs`를 저장소 `server/`에 옮겨 두기 (지금은 편집기에만 있음).
 - [ ] 폰처럼 좁은 화면에서 틀 고정 9칸이 너무 넓으면 칸 수 줄이기 (사용자 피드백 대기).
@@ -77,3 +83,4 @@
 
 ## 작업 기록
 - 2026-12-21 (계정 A) 앱 새로 작성(v3), 시트 차량별 탭과 틀 고정 9칸, 알림음 5종 wav(build-7), 스톱워치 아이콘(build-9), 인계 문서 작성.
+- 2026-12-21 (계정 B) 메인 창을 시안 A 하늘색으로 새로 그림, 서킷 전체 베스트 + 세션 베스트 차이 표시, `best` 응답에 등급/기록일시 추가, exe 이름을 LapLogger.exe로 변경.

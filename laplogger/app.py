@@ -13,19 +13,11 @@ from tkinter import messagebox, ttk
 
 from . import config as cfg
 from . import sound
-from .games import GameWatcher, fmt_lap
+from .games import GameWatcher, fmt_delta, fmt_lap
+from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, card_image, load_fonts, num_family
 from .sheets import SheetError, Uploader, call
 
 log = logging.getLogger(__name__)
-
-BG = "#14213a"
-PANEL = "#1c2b45"
-FG = "#e8eef8"
-MUTED = "#93a3bd"
-ACCENT = "#ff8000"
-GOOD = "#5fd18b"
-BAD = "#ff6b6b"
-
 
 def make_icon_image(size=64):
     from PIL import Image, ImageDraw
@@ -63,6 +55,84 @@ def make_icon_image(size=64):
     return img.resize((size, size), Image.LANCZOS)
 
 
+class Card(tk.Canvas):
+    """A rounded card drawn from a PIL image; `layout(w, h)` places its text items."""
+
+    def __init__(self, parent, height: int, fill: str, checker: bool = False):
+        super().__init__(parent, height=height, bg=BG, highlightthickness=0, borderwidth=0)
+        self.fill, self.checker = fill, checker
+        self._img = None
+        self._bg = self.create_image(0, 0, anchor="nw")
+        self.bind("<Configure>", self._resize)
+
+    def _resize(self, e):
+        try:
+            from PIL import ImageTk
+
+            self._img = ImageTk.PhotoImage(card_image(e.width, e.height, self.fill, checker=self.checker))
+            self.itemconfigure(self._bg, image=self._img)
+        except Exception:  # noqa: BLE001
+            self.configure(bg=self.fill)  # square card if the artwork can't be drawn
+        self.layout(e.width, e.height)
+
+    def layout(self, w, h):
+        pass
+
+    def set(self, item, **kw):
+        cur = {k: self.itemcget(item, k) for k in kw}
+        if any(str(cur[k]) != str(v) for k, v in kw.items()):
+            self.itemconfigure(item, **kw)
+
+
+class BestCard(Card):
+    def __init__(self, parent, num_font):
+        super().__init__(parent, height=134, fill=SKY, checker=True)
+        self.label = self.create_text(18, 18, anchor="w", text="서킷 전체 베스트", fill=INK, font=(UI, 9, "bold"))
+        self.lap = self.create_text(16, 64, anchor="w", text="-:--.---", fill=INK, font=(num_font, 40, "bold"))
+        self.note = self.create_text(18, 112, anchor="w", text="", fill=INK, font=(UI, 9))
+        self.badge_bg = self.create_rectangle(0, 0, 0, 0, fill=INK, outline=INK, state="hidden")
+        self.badge = self.create_text(0, 18, anchor="e", text="", fill=SKY, font=(UI, 9, "bold"))
+
+    def layout(self, w, h):
+        self.coords(self.badge, w - 24, 18)
+        self._badge_box()
+
+    def _badge_box(self):
+        if not self.itemcget(self.badge, "text"):
+            self.itemconfigure(self.badge_bg, state="hidden")
+            return
+        x1, y1, x2, y2 = self.bbox(self.badge)
+        self.coords(self.badge_bg, x1 - 8, y1 - 2, x2 + 8, y2 + 2)
+        self.itemconfigure(self.badge_bg, state="normal")
+        self.tag_raise(self.badge)
+
+    def show(self, lap: str, note: str, grade: str):
+        self.set(self.lap, text=lap)
+        self.set(self.note, text=note)
+        badge = f"{grade} 등급" if grade else ""
+        if self.itemcget(self.badge, "text") != badge:
+            self.itemconfigure(self.badge, text=badge)
+            self._badge_box()
+
+
+class SessionCard(Card):
+    def __init__(self, parent, num_font):
+        super().__init__(parent, height=86, fill=CARD)
+        self.label = self.create_text(18, 22, anchor="w", text="이번 세션 베스트", fill=MUTED, font=(UI, 9))
+        self.lap = self.create_text(16, 54, anchor="w", text="-:--.---", fill=FG, font=(num_font, 25, "bold"))
+        self.delta = self.create_text(0, 40, anchor="e", text="", fill=AMBER, font=(num_font, 15, "bold"))
+        self.caption = self.create_text(0, 64, anchor="e", text="", fill=MUTED, font=(UI, 9))
+
+    def layout(self, w, h):
+        self.coords(self.delta, w - 18, 38)
+        self.coords(self.caption, w - 18, 62)
+
+    def show(self, lap: str, delta: str, caption: str, color: str):
+        self.set(self.lap, text=lap)
+        self.set(self.delta, text=delta, fill=color)
+        self.set(self.caption, text=caption)
+
+
 class App:
     POLL = 0.25
 
@@ -73,11 +143,16 @@ class App:
         self.uploader = Uploader(self.config, self._on_upload)
         self.running = True
         self.tray = None
+        self.status = None
+        # sheet's all-time best for the circuit + car being driven
+        self.best_key = None
+        self.best = {"state": "idle"}
 
+        load_fonts()
         self.root = tk.Tk()
         self.root.title(cfg.APP_TITLE)
-        self.root.geometry("520x430")
-        self.root.minsize(460, 380)
+        self.root.geometry("520x640")
+        self.root.minsize(460, 560)
         self.root.configure(bg=BG)
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         try:
@@ -86,7 +161,9 @@ class App:
             self.root.iconphoto(True, self._icon)
         except Exception:  # noqa: BLE001
             pass
+        self.num_font = num_family(self.root)
         self._build()
+        self._refresh_autostart()
 
         threading.Thread(target=self._game_loop, daemon=True).start()
         self._start_tray()
@@ -98,58 +175,93 @@ class App:
 
     # ------------------------------------------------------------ UI
     def _build(self):
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure("TButton", padding=(10, 4))
-        font = ("Malgun Gothic", 10)
-        big = ("Malgun Gothic", 13, "bold")
+        root = self.root
+        pad = 20
 
-        top = tk.Frame(self.root, bg=PANEL, padx=14, pady=10)
-        top.pack(fill="x")
-        self.v_game = tk.StringVar(value="게임을 기다리는 중")
-        self.v_track = tk.StringVar(value="")
-        self.v_car = tk.StringVar(value="")
-        self.v_best = tk.StringVar(value="")
-        self.l_game = tk.Label(top, textvariable=self.v_game, bg=PANEL, fg=MUTED, font=big, anchor="w")
-        self.l_game.pack(fill="x")
-        for var in (self.v_track, self.v_car):
-            tk.Label(top, textvariable=var, bg=PANEL, fg=FG, font=font, anchor="w").pack(fill="x")
-        tk.Label(top, textvariable=self.v_best, bg=PANEL, fg=ACCENT, font=("Malgun Gothic", 11, "bold"), anchor="w").pack(fill="x")
-
-        mid = tk.Frame(self.root, bg=BG, padx=14, pady=8)
-        mid.pack(fill="both", expand=True)
-        tk.Label(mid, text="기록 내역", bg=BG, fg=MUTED, font=font, anchor="w").pack(fill="x")
-        self.logbox = tk.Listbox(mid, bg="#0f1a2e", fg=FG, font=("Malgun Gothic", 9), borderwidth=0,
-                                 highlightthickness=0, selectbackground=PANEL, activestyle="none")
-        self.logbox.pack(fill="both", expand=True, pady=(4, 0))
-
-        bottom = tk.Frame(self.root, bg=BG, padx=14, pady=10)
-        bottom.pack(fill="x")
+        head = tk.Frame(root, bg=BG, padx=pad, pady=12)
+        head.pack(fill="x")
+        self.dot = tk.Canvas(head, width=10, height=10, bg=BG, highlightthickness=0)
+        self.dot_item = self.dot.create_oval(1, 1, 9, 9, fill=FAINT, outline="")
+        self.dot.pack(side="left", padx=(0, 8))
+        self.v_game = tk.StringVar(value="연결 안 됨")
+        self.v_session = tk.StringVar(value="")
+        tk.Label(head, textvariable=self.v_game, bg=BG, fg=FG, font=(UI, 10, "bold")).pack(side="left")
+        tk.Label(head, textvariable=self.v_session, bg=BG, fg=MUTED, font=(UI, 9)).pack(side="left", padx=(8, 0))
         self.v_sheet = tk.StringVar(value="")
-        tk.Label(bottom, textvariable=self.v_sheet, bg=BG, fg=MUTED, font=("Malgun Gothic", 9), anchor="w").pack(side="left", fill="x", expand=True)
-        ttk.Button(bottom, text="시트 열기", command=self.open_sheet).pack(side="right", padx=(6, 0))
-        ttk.Button(bottom, text="설정", command=self.open_settings).pack(side="right")
-        self._refresh_sheet_label()
+        self.l_sheet = tk.Label(head, textvariable=self.v_sheet, bg=BG, fg=MUTED, font=(UI, 9))
+        self.l_sheet.pack(side="right")
+        tk.Frame(root, bg=LINE, height=1).pack(fill="x")
 
-    def add_log(self, text: str):
-        stamp = time.strftime("%H:%M")
-        self.logbox.insert(0, f"{stamp}  {text}")
-        if self.logbox.size() > 200:
-            self.logbox.delete(200, "end")
-        log.info(text)
+        title = tk.Frame(root, bg=BG, padx=pad)
+        title.pack(fill="x", pady=(16, 0))
+        self.v_track = tk.StringVar(value="게임을 기다리는 중")
+        self.v_car = tk.StringVar(value="")
+        tk.Label(title, textvariable=self.v_track, bg=BG, fg=FG, font=(UI, 16, "bold"), anchor="w").pack(fill="x")
+        tk.Label(title, textvariable=self.v_car, bg=BG, fg="#b9c0bc", font=(UI, 10), anchor="w").pack(fill="x")
+
+        self.best_card = BestCard(root, self.num_font)
+        self.best_card.pack(fill="x", padx=pad, pady=(14, 0))
+        self.session_card = SessionCard(root, self.num_font)
+        self.session_card.pack(fill="x", padx=pad, pady=(10, 0))
+
+        tk.Label(root, text="기록 내역", bg=BG, fg=MUTED, font=(UI, 9), anchor="w").pack(fill="x", padx=pad, pady=(16, 4))
+
+        bottom = tk.Frame(root, bg=BG)
+        bottom.pack(side="bottom", fill="x")
+        tk.Frame(bottom, bg=LINE, height=1).pack(fill="x")
+        btns = tk.Frame(bottom, bg=BG, padx=pad, pady=12)
+        btns.pack(fill="x")
+        self._button(btns, "시트 열기", self.open_sheet, primary=True).pack(side="right", padx=(8, 0))
+        self._button(btns, "설정", self.open_settings).pack(side="right")
+
+        self.logbox = tk.Text(root, bg=BG, fg=FG, font=(UI, 9), borderwidth=0, highlightthickness=0,
+                              wrap="none", cursor="arrow", spacing1=6, spacing3=6, height=6)
+        self.logbox.pack(fill="both", expand=True, padx=pad)
+        self.logbox.tag_configure("time", foreground=FAINT, font=(self.num_font, 9))
+        self.logbox.tag_configure("hl", foreground=SKY, font=(self.num_font, 9, "bold"))
+        self.logbox.tag_configure("num", font=(self.num_font, 9, "bold"))
+        self.logbox.tag_configure("good", foreground=SKY, font=(self.num_font, 9, "bold"))
+        self.logbox.tag_configure("warn", foreground=AMBER, font=(self.num_font, 9, "bold"))
+        self.logbox.tag_configure("muted", foreground=MUTED)
+        self.logbox.tag_configure("bad", foreground=BAD)
+        self.logbox.bind("<Configure>", lambda e: self.logbox.configure(tabs=(max(e.width - 4, 50), "right")))
+        self.logbox.configure(state="disabled")
+
+        self._refresh_sheet_label()
+        self._render()
+
+    def _button(self, parent, text, cmd, primary=False):
+        bg, fg = (FG, INK) if primary else (CARD, FG)
+        return tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=SKY if primary else LINE,
+                         activeforeground=INK if primary else FG, relief="flat", borderwidth=0, highlightthickness=0, cursor="hand2",
+                         padx=16, pady=6, font=(UI, 10, "bold" if primary else "normal"))
+
+    def add_log(self, *parts, right=None):
+        """parts: plain strings or (text, tag) pairs; right: (text, tag) shown at the right edge."""
+        segs = [p if isinstance(p, tuple) else (p, None) for p in parts]
+        box = self.logbox
+        box.configure(state="normal")
+        box.insert("1.0", "\n")
+        if right:
+            box.insert("1.0", right[0], right[1] or ())
+            box.insert("1.0", "\t")
+        for text, tag in reversed(segs):
+            box.insert("1.0", text, tag or ())
+        box.insert("1.0", time.strftime("%H:%M") + "   ", "time")
+        if int(box.index("end-1c").split(".")[0]) > 200:
+            box.delete("201.0", "end")
+        box.configure(state="disabled")
+        log.info("".join(t for t, _ in segs) + (f"  {right[0]}" if right else ""))
 
     def _refresh_sheet_label(self, extra: str = ""):
         if not self.config.url:
-            self.v_sheet.set("구글시트가 연결되지 않았어요 → 설정")
+            self.v_sheet.set("구글시트 연결 안 됨 → 설정")
+            self.l_sheet.configure(fg=AMBER)
             return
         n = self.uploader.pending()
-        txt = "구글시트 연결됨"
-        if n:
-            txt = f"보내지 못한 기록 {n}개 (자동으로 다시 보내요)"
+        txt = f"보내지 못한 기록 {n}개 · 자동 재전송" if n else "구글시트 연결됨"
         self.v_sheet.set(extra or txt)
+        self.l_sheet.configure(fg=BAD if extra else (AMBER if n else MUTED))
 
     # ------------------------------------------------------------ loops
     def _game_loop(self):
@@ -175,36 +287,119 @@ class App:
                     self._new_lap(data)
                 elif kind == "upload":
                     self._upload_done(*data)
+                elif kind == "best":
+                    self._best_loaded(*data)
         except queue.Empty:
             pass
         if self.running:
             self.root.after(200, self._tick)
 
-    def _show_status(self, st):
-        if not st.connected:
-            self.v_game.set("게임을 기다리는 중")
-            self.l_game.configure(fg=MUTED)
-            self.v_track.set("LMU 또는 오토모빌리스타2를 실행하면 자동으로 연결돼요")
-            self.v_car.set("")
-            self.v_best.set("")
+    # ------------------------------------------------------------ circuit best
+    def _fetch_best(self, st):
+        key = st.key()
+        self.best_key = key
+        if key is None:
+            self.best = {"state": "idle"}
             return
-        name = "르망 얼티밋 (LMU)" if st.game == "LMU" else "오토모빌리스타2"
-        self.v_game.set(f"● {name}")
-        self.l_game.configure(fg=GOOD)
-        if st.circuit:
-            self.v_track.set(f"서킷  {st.circuit}" + (f"   ·   {st.session}" if st.session else ""))
-            self.v_car.set(f"차량  {st.car}")
-            self.v_best.set(f"이번 세션 베스트  {fmt_lap(st.session_best)}")
+        if not self.config.url:
+            self.best = {"state": "nourl"}
+            return
+        self.best = {"state": "loading"}
+        url, secret, query = self.config.url, self.config.secret, st.best_query()
+
+        def work():
+            try:
+                res, err = call(url, secret, query, timeout=20), None
+            except SheetError as e:
+                res, err = None, str(e)
+            self.events.put(("best", (key, res, err)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _best_loaded(self, key, res, err):
+        if key != self.best_key:
+            return
+        if err:
+            log.warning("circuit best lookup failed: %s", err)
+            self.best = {"state": "error"}
+        elif res.get("best"):
+            self.best = {"state": "ok", "best": float(res["best"]), "grade": res.get("grade") or "", "time": res.get("time") or ""}
         else:
+            self.best = {"state": "none"}
+        self._render()
+
+    def _set_best_from_sheet(self, item, lap, grade, when):
+        key = (item.get("game"), item.get("circuit"), item.get("car"))
+        if key != self.best_key or not lap:
+            return
+        self.best = {"state": "ok", "best": float(lap), "grade": grade or "", "time": when or ""}
+
+    def _best_lap(self):
+        return self.best.get("best") if self.best.get("state") == "ok" else None
+
+    # ------------------------------------------------------------ rendering
+    def _show_status(self, st):
+        self.status = st
+        if st.key() != self.best_key:
+            self._fetch_best(st)
+        self._render()
+
+    def _render(self):
+        st = self.status
+        if st is None or not st.connected:
+            self.dot.itemconfigure(self.dot_item, fill=FAINT)
+            self.v_game.set("연결 안 됨")
+            self.v_session.set("")
+            self.v_track.set("게임을 기다리는 중")
+            self.v_car.set("LMU 또는 오토모빌리스타2를 실행하면 자동으로 연결돼요")
+            self.best_card.show("-:--.---", "서킷에 들어가면 이 차량의 최고 기록이 보여요", "")
+            self.session_card.show("-:--.---", "", "", MUTED)
+            return
+        self.dot.itemconfigure(self.dot_item, fill=SKY)
+        self.v_game.set("르망 얼티밋" if st.game == "LMU" else "오토모빌리스타2")
+        self.v_session.set(st.session if st.circuit else "")
+        if not st.circuit:
             self.v_track.set("메뉴 / 차고에 있어요")
-            self.v_car.set("")
-            self.v_best.set("")
+            self.v_car.set("서킷에 들어가면 기록을 시작해요")
+            self.best_card.show("-:--.---", "", "")
+            self.session_card.show("-:--.---", "", "", MUTED)
+            return
+        self.v_track.set(st.circuit)
+        self.v_car.set(f"{st.car} · {st.cls}" if st.cls else st.car)
+
+        b = self.best
+        notes = {
+            "loading": "시트에서 불러오는 중…",
+            "none": "시트에 아직 기록이 없어요",
+            "nourl": "구글시트를 연결하면 보여요",
+            "error": "시트에서 불러오지 못했어요",
+        }
+        if b.get("state") == "ok":
+            self.best_card.show(fmt_lap(b["best"]), f"{b['time']} 기록" if b.get("time") else "", b.get("grade", ""))
+        else:
+            self.best_card.show("-:--.---", notes.get(b.get("state"), ""), "")
+
+        sb, best = st.session_best, self._best_lap()
+        if sb > 0 and best:
+            gap = sb - best
+            if gap < -0.0005:
+                self.session_card.show(fmt_lap(sb), fmt_delta(gap), "새 기록!", SKY)
+            else:
+                self.session_card.show(fmt_lap(sb), fmt_delta(gap), "베스트까지", AMBER)
+        elif sb > 0 and b.get("state") == "none":
+            self.session_card.show(fmt_lap(sb), "첫 기록", "시트에 새로 올라가요", SKY)
+        else:
+            self.session_card.show(fmt_lap(sb) if sb > 0 else "-:--.---", "", "", MUTED)
 
     def _new_lap(self, rec):
-        game = "LMU" if rec.game == "LMU" else "오모빌2"
-        self.add_log(f"[{game}] 새 베스트 {fmt_lap(rec.lap)} — {rec.circuit} / {rec.car}")
+        best = self._best_lap() if (rec.game, rec.circuit, rec.car) == self.best_key else None
+        right = None
+        if best:
+            gap = rec.lap - best
+            right = (fmt_delta(gap), "good" if gap < 0 else "warn")
+        self.add_log("세션 베스트 ", (fmt_lap(rec.lap), "hl"), right=right)
         if not self.config.url:
-            self.add_log("  구글시트가 연결되지 않아 기록을 보관만 해요 (설정에서 연결)")
+            self.add_log(("구글시트가 연결되지 않아 기록을 보관만 해요 (설정에서 연결)", "muted"))
         self.uploader.add(rec.payload())
         self._refresh_sheet_label()
 
@@ -213,19 +408,31 @@ class App:
             self._refresh_sheet_label(f"보내기 실패: {err}")
             return
         lap = fmt_lap(item.get("lap"))
-        where = f"{res.get('circuit')} / {res.get('car')}"
         if res.get("updated"):
             prev = res.get("prev")
-            gain = f" ({fmt_lap(prev)} → {lap}, {prev - item['lap']:.3f}초 단축)" if prev else " (첫 기록)"
-            self.add_log(f"  ✔ 시트 저장{gain} — {where}")
+            if prev:
+                self.add_log("시트 저장 ", (f"{fmt_lap(prev)} → {lap}", "hl"), right=(fmt_delta(item["lap"] - prev), "good"))
+            else:
+                self.add_log("시트 저장 ", (lap, "hl"), " · 첫 기록", right=("NEW", "good"))
             if res.get("newCar"):
-                self.add_log(f"  새 차량 탭을 만들었어요: {res.get('car')}")
-            self.notify("새 베스트랩 저장", f"{lap}  {where}")
+                self.add_log((f"새 차량 탭을 만들었어요: {res.get('car')}", "muted"))
+            self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
+            self.notify("새 베스트랩 저장", f"{lap}  {res.get('circuit')} / {res.get('car')}")
             if self.config.sound:
                 sound.play(self.config.sound_index)
         else:
-            self.add_log(f"  시트 기록이 더 빨라서 그대로 둬요 ({fmt_lap(res.get('prev'))}) — {where}")
+            self.add_log(("시트 기록이 더 빨라서 그대로 둬요 ", "muted"), (fmt_lap(res.get("prev")), "num"))
+            self._set_best_from_sheet(item, res.get("prev"), res.get("grade"), res.get("time"))
         self._refresh_sheet_label()
+        self._render()
+
+    def _refresh_autostart(self):
+        """Keep the autostart entry pointing at this exe, e.g. after it was renamed."""
+        try:
+            if getattr(sys, "frozen", False) and cfg.autostart_enabled():
+                cfg.set_autostart(True)
+        except OSError:
+            log.exception("autostart refresh failed")
 
     # ------------------------------------------------------------ actions
     def open_sheet(self):
@@ -320,11 +527,11 @@ class SettingsDialog:
         self.v_hidden = tk.BooleanVar(value=app.config.start_hidden)
         self.v_sound = tk.BooleanVar(value=app.config.sound)
         tk.Checkbutton(top, text="윈도우를 켜면 자동으로 실행 (트레이로)", variable=self.v_auto, bg=BG, fg=FG,
-                       selectcolor=PANEL, activebackground=BG, activeforeground=FG, font=font).grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+                       selectcolor=CARD, activebackground=BG, activeforeground=FG, font=font).grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
         tk.Checkbutton(top, text="실행할 때 창 없이 트레이로 시작", variable=self.v_hidden, bg=BG, fg=FG,
-                       selectcolor=PANEL, activebackground=BG, activeforeground=FG, font=font).grid(row=5, column=0, columnspan=2, sticky="w")
+                       selectcolor=CARD, activebackground=BG, activeforeground=FG, font=font).grid(row=5, column=0, columnspan=2, sticky="w")
         tk.Checkbutton(top, text="신기록 저장되면 소리 내기", variable=self.v_sound, bg=BG, fg=FG,
-                       selectcolor=PANEL, activebackground=BG, activeforeground=FG, font=font).grid(row=6, column=0, columnspan=2, sticky="w")
+                       selectcolor=CARD, activebackground=BG, activeforeground=FG, font=font).grid(row=6, column=0, columnspan=2, sticky="w")
         snd = tk.Frame(top, bg=BG)
         snd.grid(row=7, column=0, columnspan=2, sticky="w", pady=(2, 0))
         tk.Label(snd, text="소리 종류", bg=BG, fg=FG, font=font).pack(side="left")
@@ -357,7 +564,7 @@ class SettingsDialog:
                 ok = True
             except SheetError as e:
                 text, ok = f"연결 실패: {e}", False
-            self.top.after(0, lambda: (self.v_msg.set(text), self.msg.configure(fg=GOOD if ok else BAD)))
+            self.top.after(0, lambda: (self.v_msg.set(text), self.msg.configure(fg=SKY if ok else BAD)))
 
         threading.Thread(target=work, daemon=True).start()
 

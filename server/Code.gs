@@ -204,8 +204,12 @@ function best_(p) {
   const rows = readRows_(sh, L);
   const k = resolve_(p, rows);
   const r = findRow_(rows, k.circuit, k.car);
-  const cL = L.col('베스트랩');
-  return { ok: true, circuit: k.circuit, car: k.car, best: r ? toSec_(r.values[cL]) : null };
+  const cL = L.col('베스트랩'), cG = L.col('등급'), cT = L.col('기록일시');
+  const best = r ? toSec_(r.values[cL]) : null;
+  return {
+    ok: true, circuit: k.circuit, car: k.car, cls: r ? r.cls : '', best: best,
+    grade: r && cG >= 0 ? r.disp[cG] : '', time: r && cT >= 0 ? r.disp[cT] : ''
+  };
 }
 
 function record_(p) {
@@ -219,7 +223,11 @@ function record_(p) {
   let r = findRow_(rows, k.circuit, k.car);
   const prev = r ? toSec_(r.values[cL]) : null;
   if (prev && prev <= sec + 0.0005) {
-    return { ok: true, updated: false, prev: prev, circuit: k.circuit, car: k.car };
+    const cG0 = L.col('등급'), cT0 = L.col('기록일시');
+    return {
+      ok: true, updated: false, prev: prev, circuit: k.circuit, car: k.car,
+      grade: cG0 >= 0 ? r.disp[cG0] : '', time: cT0 >= 0 ? r.disp[cT0] : ''
+    };
   }
 
   let newCar = false, rowNum, cls = p.cls || '';
@@ -278,7 +286,11 @@ function record_(p) {
   if (k.game === 'LMU' && newCar) {
     try { setupLapTabs(); } catch (e) {}
   }
-  return { ok: true, updated: true, prev: prev, lap: sec, circuit: k.circuit, car: k.car, newCar: newCar, row: rowNum };
+  const cG = L.col('등급'), cT = L.col('기록일시');
+  return {
+    ok: true, updated: true, prev: prev, lap: sec, circuit: k.circuit, car: k.car, newCar: newCar, row: rowNum,
+    grade: cG >= 0 ? values[cG] : '', time: cT >= 0 ? values[cT] : ''
+  };
 }
 
 /* ---------- 한 번만 실행: 탭 준비 ---------- */

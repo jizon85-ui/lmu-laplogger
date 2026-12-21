@@ -53,6 +53,27 @@ class Status:
     car: str = ""
     session: str = ""
     session_best: float = 0.0
+    cls: str = ""
+    circuit_alt: str = ""
+    car_alt: str = ""
+
+    def key(self) -> tuple | None:
+        """Identifies the circuit + car being driven, or None when not on track."""
+        if not (self.connected and self.circuit and self.car):
+            return None
+        return (self.game, self.circuit, self.car)
+
+    def best_query(self) -> dict:
+        """Payload asking the sheet for this circuit + car's all-time best."""
+        return {
+            "action": "best",
+            "game": self.game,
+            "circuit": self.circuit,
+            "circuitAlt": self.circuit_alt,
+            "car": self.car,
+            "carAlt": self.car_alt,
+            "cls": self.cls,
+        }
 
 
 def now_text() -> str:
@@ -224,6 +245,7 @@ class LMUReader:
 
         status.game, status.connected = self.game, True
         status.circuit, status.car, status.session = track, car, session
+        status.cls, status.car_alt = cls, entry if model else ""
         status.session_best = best if best > 0 else 0.0
 
         key = (track, sc.mSession, entry, model)
@@ -297,6 +319,7 @@ class AMS2Reader:
         best = float(d.mBestLapTime)
 
         status.circuit, status.car, status.session = track, car, session
+        status.cls, status.circuit_alt = cls, track_en if track_en != track else ""
         status.session_best = best if best > 0 else 0.0
 
         key = (track, d.mSessionState, car)
@@ -365,6 +388,13 @@ def fmt_lap(sec: float | None) -> str:
         return "-"
     ms = round(sec * 1000)
     return f"{ms // 60000}:{(ms // 1000) % 60:02d}.{ms % 1000:03d}"
+
+
+def fmt_delta(sec: float) -> str:
+    """Signed gap in seconds: +0.675 / −0.311 (true minus sign)."""
+    ms = round(sec * 1000)
+    sign = "+" if ms > 0 else "−" if ms < 0 else "±"
+    return f"{sign}{abs(ms) // 1000}.{abs(ms) % 1000:03d}"
 
 
 if __name__ == "__main__":  # quick console check
