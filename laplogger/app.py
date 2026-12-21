@@ -28,37 +28,38 @@ BAD = "#ff6b6b"
 
 
 def make_icon_image(size=64):
-    import math
-
     from PIL import Image, ImageDraw
 
-    S = 512
+    S = 768
+    k = S / 192  # artwork is laid out on a 192 x 192 grid
     img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((8, 8, S - 8, S - 8), radius=110, fill=(22, 30, 46, 255))
-    # orange speed stripes, bottom-left
-    for y, w in [(300, 120), (350, 95), (400, 70)]:
-        d.rounded_rectangle((176 - w, y - 13, 176, y + 13), radius=13, fill=(255, 128, 0, 255))
-    # waving checkered flag
-    x0, y0, fw, fh, cols, rows = 210, 96, 255, 200, 4, 3
-    def pt(u, v):
-        x = x0 + u * fw
-        y = y0 + v * fh + 26 * math.sin(u * math.pi * 1.6) - 10 * u
-        return (x, y)
-    for r in range(rows):
-        for c in range(cols):
-            col = (245, 245, 245, 255) if (r + c) % 2 == 0 else (10, 10, 10, 255)
-            steps = 6
-            u0, u1, v0, v1 = c / cols, (c + 1) / cols, r / rows, (r + 1) / rows
-            poly = [pt(u0 + (u1 - u0) * k / steps, v0) for k in range(steps + 1)]
-            poly += [pt(u1 - (u1 - u0) * k / steps, v1) for k in range(steps + 1)]
-            d.polygon(poly, fill=col)
-    # outline of flag
-    edge = [pt(k / 40, 0) for k in range(41)] + [pt(1, 1)] + [pt(1 - k / 40, 1) for k in range(41)]
-    d.line(edge + [edge[0]], fill=(245, 245, 245, 255), width=8, joint="curve")
-    # pole
-    d.rounded_rectangle((190, 74, 214, 450), radius=12, fill=(235, 235, 235, 255))
-    d.ellipse((182, 60, 222, 100), fill=(255, 128, 0, 255))
+    WHITE, LIME = (255, 255, 255, 255), (163, 248, 15, 255)
+
+    def P(*v):
+        return [x * k for x in v]
+
+    d.rounded_rectangle(P(2, 2, 190, 190), radius=26 * k, fill=(28, 32, 34, 255))
+    cx, cy, r = 92, 110, 61
+    # lime checkered band, clipped to the dial
+    band = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    b = ImageDraw.Draw(band)
+    cw, ch, skew = 26, 20, 8
+    for row, (y0, cols) in enumerate([(86, (0, 2)), (108, (-1, 1))]):
+        for c in cols:
+            x0 = 64 + c * cw - row * skew
+            b.polygon(P(x0 + skew, y0, x0 + cw + skew, y0, x0 + cw, y0 + ch, x0, y0 + ch), fill=LIME)
+    mask = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(mask).ellipse(P(cx - r + 6, cy - r + 6, cx + r - 6, cy + r - 6), fill=255)
+    img.paste(band, (0, 0), Image.composite(band, Image.new("RGBA", (S, S)), mask).getchannel("A"))
+    # dial ring, crown and side button
+    d.ellipse(P(cx - r, cy - r, cx + r, cy + r), outline=WHITE, width=round(13 * k))
+    d.rounded_rectangle(P(73, 16, 119, 31), radius=4 * k, fill=WHITE)
+    d.rectangle(P(85, 30, 99, 46), fill=WHITE)
+    btn = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    ImageDraw.Draw(btn).rounded_rectangle(P(126, 43, 154, 57), radius=3 * k, fill=WHITE)
+    btn = btn.rotate(-42, center=(140 * k, 50 * k), resample=Image.BICUBIC)
+    img.alpha_composite(btn)
     return img.resize((size, size), Image.LANCZOS)
 
 
