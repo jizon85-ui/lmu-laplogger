@@ -140,4 +140,6 @@ from laplogger import sound  # noqa: E402
 
 check(all(os.path.isfile(sound.path(i)) for i in range(len(sound.NAMES))), "sound files bundled")
 check(sound.path(99) == sound.path(0), "bad sound index falls back to 1")
+check(all(os.path.isfile(sound.path(i, pb=True)) for i in range(len(sound.PB_NAMES))), "personal-best sounds bundled")
+check(sound.path(0, pb=True) != sound.path(0), "personal-best sounds are separate files")
 print("all good")

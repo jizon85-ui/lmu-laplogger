@@ -13,7 +13,7 @@ from tkinter import messagebox, ttk
 
 from . import config as cfg
 from . import sound
-from .games import GameWatcher, fmt_delta, fmt_lap, grade_for
+from .games import GameWatcher, fmt_delta, fmt_lap, grade_for, now_text
 from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, card_image, load_fonts, num_family
 from .sheets import SheetError, Uploader, call
 
@@ -160,6 +160,7 @@ class App:
         # sheet's all-time best for the circuit + car being driven
         self.best_key = None
         self.best = {"state": "idle"}
+        self._sound_after_upload: set = set()  # laps whose sound waits for the sheet's answer
 
         load_fonts()
         self.root = tk.Tk()
@@ -418,6 +419,18 @@ class App:
             right = (fmt_delta(gap), "good" if gap < 0 else "warn")
         g = self._grade(rec.lap) if (rec.game, rec.circuit, rec.car) == self.best_key else ""
         self.add_log("세션 베스트 ", (fmt_lap(rec.lap), "hl"), (f"  {g}", "muted") if g else "", right=right)
+        # personal best = faster than the sheet's record for this circuit + car
+        state = self.best.get("state") if (rec.game, rec.circuit, rec.car) == self.best_key else None
+        if state == "ok":
+            pb = rec.lap < best - 0.0005
+            self._play(pb)
+            if pb:
+                self.best = dict(self.best, best=rec.lap, grade="", time=now_text())
+        elif state == "none":
+            self._play(True)
+            self.best = {"state": "ok", "best": rec.lap, "grade": "", "time": now_text(), "ref": self.best.get("ref")}
+        else:
+            self._sound_after_upload.add(self._lap_id(rec.payload()))
         if not self.config.url:
             self.add_log(("구글시트가 연결되지 않아 기록을 보관만 해요 (설정에서 연결)", "muted"))
         self.uploader.add(rec.payload())
@@ -439,14 +452,30 @@ class App:
             if res.get("newCar"):
                 self.add_log((f"새 차량 탭을 만들었어요: {res.get('car')}", "muted"))
             self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
-            self.notify("새 베스트랩 저장", f"{lap}  {res.get('circuit')} / {res.get('car')}")
-            if self.config.sound:
-                sound.play(self.config.sound_index)
+            self.notify("개인 신기록 저장", f"{lap}  {res.get('circuit')} / {res.get('car')}")
+            self._play_after_upload(item, True)
         else:
+            self._play_after_upload(item, False)
             self.add_log(("시트 기록이 더 빨라서 그대로 둬요 ", "muted"), (fmt_lap(res.get("prev")), "num"))
             self._set_best_from_sheet(item, res.get("prev"), res.get("grade"), res.get("time"))
         self._refresh_sheet_label()
         self._render()
+
+    def _play(self, pb: bool):
+        if pb and self.config.pb_sound:
+            sound.play(self.config.pb_sound_index, pb=True)
+        elif not pb and self.config.sound:
+            sound.play(self.config.sound_index)
+
+    @staticmethod
+    def _lap_id(payload: dict) -> tuple:
+        return (payload.get("game"), payload.get("circuit"), payload.get("car"), payload.get("lap"), payload.get("time"))
+
+    def _play_after_upload(self, item: dict, pb: bool):
+        lid = self._lap_id(item)
+        if lid in self._sound_after_upload:
+            self._sound_after_upload.discard(lid)
+            self._play(pb)
 
     def _refresh_autostart(self):
         """Keep the autostart entry pointing at this exe, e.g. after it was renamed."""
@@ -548,19 +577,14 @@ class SettingsDialog:
         self.v_auto = tk.BooleanVar(value=cfg.autostart_enabled())
         self.v_hidden = tk.BooleanVar(value=app.config.start_hidden)
         self.v_sound = tk.BooleanVar(value=app.config.sound)
+        self.v_pb_sound = tk.BooleanVar(value=app.config.pb_sound)
         tk.Checkbutton(top, text="윈도우를 켜면 자동으로 실행 (트레이로)", variable=self.v_auto, bg=BG, fg=FG,
                        selectcolor=CARD, activebackground=BG, activeforeground=FG, font=font).grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
         tk.Checkbutton(top, text="실행할 때 창 없이 트레이로 시작", variable=self.v_hidden, bg=BG, fg=FG,
                        selectcolor=CARD, activebackground=BG, activeforeground=FG, font=font).grid(row=5, column=0, columnspan=2, sticky="w")
-        tk.Checkbutton(top, text="신기록 저장되면 소리 내기", variable=self.v_sound, bg=BG, fg=FG,
-                       selectcolor=CARD, activebackground=BG, activeforeground=FG, font=font).grid(row=6, column=0, columnspan=2, sticky="w")
-        snd = tk.Frame(top, bg=BG)
-        snd.grid(row=7, column=0, columnspan=2, sticky="w", pady=(2, 0))
-        tk.Label(snd, text="소리 종류", bg=BG, fg=FG, font=font).pack(side="left")
-        self.cb_sound = ttk.Combobox(snd, state="readonly", width=16, values=[f"{i + 1}. {n}" for i, n in enumerate(sound.NAMES)])
-        self.cb_sound.current(min(max(app.config.sound_index, 0), len(sound.NAMES) - 1))
-        self.cb_sound.pack(side="left", padx=8)
-        ttk.Button(snd, text="들어보기", command=lambda: sound.play(self.cb_sound.current())).pack(side="left")
+        self.cb_sound = self._sound_row(6, "이번 세션 베스트 갱신 소리", self.v_sound, sound.NAMES, app.config.sound_index, False)
+        self.cb_pb_sound = self._sound_row(7, "개인 신기록 (시트 기록 갱신) 소리", self.v_pb_sound, sound.PB_NAMES,
+                                           app.config.pb_sound_index, True)
 
         self.v_msg = tk.StringVar(value="")
         self.msg = tk.Label(top, textvariable=self.v_msg, bg=BG, fg=MUTED, font=font, anchor="w", justify="left", wraplength=460)
@@ -572,6 +596,18 @@ class SettingsDialog:
         ttk.Button(btns, text="저장", command=self.save).pack(side="left", padx=4)
         ttk.Button(btns, text="닫기", command=top.destroy).pack(side="left", padx=4)
         top.grab_set()
+
+    def _sound_row(self, row, text, var, names, index, pb):
+        font = ("Malgun Gothic", 10)
+        box = tk.Frame(self.top, bg=BG)
+        box.grid(row=row, column=0, columnspan=2, sticky="w", pady=(10 if row == 6 else 4, 0))
+        tk.Checkbutton(box, text=text, variable=var, bg=BG, fg=FG, selectcolor=CARD, activebackground=BG,
+                       activeforeground=FG, font=font, width=28, anchor="w").pack(side="left")
+        cb = ttk.Combobox(box, state="readonly", width=14, values=[f"{i + 1}. {n}" for i, n in enumerate(names)])
+        cb.current(min(max(index, 0), len(names) - 1))
+        cb.pack(side="left", padx=6)
+        ttk.Button(box, text="들어보기", command=lambda: sound.play(cb.current(), pb=pb)).pack(side="left")
+        return cb
 
     def test(self):
         url, secret = self.url.get().strip(), self.secret.get().strip()
@@ -596,6 +632,8 @@ class SettingsDialog:
         c.start_hidden = bool(self.v_hidden.get())
         c.sound = bool(self.v_sound.get())
         c.sound_index = max(self.cb_sound.current(), 0)
+        c.pb_sound = bool(self.v_pb_sound.get())
+        c.pb_sound_index = max(self.cb_pb_sound.current(), 0)
         c.save()
         try:
             cfg.set_autostart(bool(self.v_auto.get()))

@@ -36,8 +36,10 @@ class Config:
     url: str = ""
     secret: str = ""
     start_hidden: bool = False
-    sound: bool = True
+    sound: bool = True  # session best
     sound_index: int = 0
+    pb_sound: bool = True  # personal best (beats the sheet record)
+    pb_sound_index: int = 0
 
     @classmethod
     def load(cls) -> "Config":
