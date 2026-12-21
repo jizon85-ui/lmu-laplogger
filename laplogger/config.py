@@ -37,6 +37,7 @@ class Config:
     secret: str = ""
     start_hidden: bool = False
     sound: bool = True
+    sound_index: int = 0
 
     @classmethod
     def load(cls) -> "Config":

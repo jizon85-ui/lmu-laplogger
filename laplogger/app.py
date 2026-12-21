@@ -199,7 +199,7 @@ class App:
                 self.add_log(f"  새 차량 탭을 만들었어요: {res.get('car')}")
             self.notify("새 베스트랩 저장", f"{lap}  {where}")
             if self.config.sound:
-                sound.play_record()
+                sound.play(self.config.sound_index)
         else:
             self.add_log(f"  시트 기록이 더 빨라서 그대로 둬요 ({fmt_lap(res.get('prev'))}) — {where}")
         self._refresh_sheet_label()
@@ -302,13 +302,20 @@ class SettingsDialog:
                        selectcolor=PANEL, activebackground=BG, activeforeground=FG, font=font).grid(row=5, column=0, columnspan=2, sticky="w")
         tk.Checkbutton(top, text="신기록 저장되면 소리 내기", variable=self.v_sound, bg=BG, fg=FG,
                        selectcolor=PANEL, activebackground=BG, activeforeground=FG, font=font).grid(row=6, column=0, columnspan=2, sticky="w")
+        snd = tk.Frame(top, bg=BG)
+        snd.grid(row=7, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        tk.Label(snd, text="소리 종류", bg=BG, fg=FG, font=font).pack(side="left")
+        self.cb_sound = ttk.Combobox(snd, state="readonly", width=16, values=[f"{i + 1}. {n}" for i, n in enumerate(sound.NAMES)])
+        self.cb_sound.current(min(max(app.config.sound_index, 0), len(sound.NAMES) - 1))
+        self.cb_sound.pack(side="left", padx=8)
+        ttk.Button(snd, text="들어보기", command=lambda: sound.play(self.cb_sound.current())).pack(side="left")
 
         self.v_msg = tk.StringVar(value="")
         self.msg = tk.Label(top, textvariable=self.v_msg, bg=BG, fg=MUTED, font=font, anchor="w", justify="left", wraplength=460)
         self.msg.grid(row=7, column=0, columnspan=2, sticky="we", pady=(10, 4))
 
         btns = tk.Frame(top, bg=BG)
-        btns.grid(row=8, column=0, columnspan=2, sticky="e", pady=(6, 0))
+        btns.grid(row=9, column=0, columnspan=2, sticky="e", pady=(6, 0))
         ttk.Button(btns, text="연결 테스트", command=self.test).pack(side="left", padx=4)
         ttk.Button(btns, text="저장", command=self.save).pack(side="left", padx=4)
         ttk.Button(btns, text="닫기", command=top.destroy).pack(side="left", padx=4)
@@ -336,6 +343,7 @@ class SettingsDialog:
         c.url, c.secret = self.url.get().strip(), self.secret.get().strip()
         c.start_hidden = bool(self.v_hidden.get())
         c.sound = bool(self.v_sound.get())
+        c.sound_index = max(self.cb_sound.current(), 0)
         c.save()
         try:
             cfg.set_autostart(bool(self.v_auto.get()))
