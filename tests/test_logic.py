@@ -125,4 +125,8 @@ check(fx["브레이크 바이어스(앞%)"] == "56" and fx["ABS"] == "" and fx["
 check(fx["공기압 앞(kPa·주행 중)"] == "196 / 195" and fx["공기압 뒤(kPa·주행 중)"] == "194", "AMS2 pressures")
 check(fx["윙 앞/뒤(0~1)"] == "1.0 / 0.9" and fx["연료(L)"] == "25.8" and fx["탱크(L)"] == "114", "AMS2 wings/fuel")
 check(fx["컴파운드"] == "소프트 슬릭" and fx["비"] == "맑음", "AMS2 compound / weather")
+from laplogger import sound  # noqa: E402
+
+check(all(os.path.isfile(sound.path(i)) for i in range(len(sound.NAMES))), "sound files bundled")
+check(sound.path(99) == sound.path(0), "bad sound index falls back to 1")
 print("all good")
