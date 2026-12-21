@@ -1,0 +1,350 @@
+/**
+ * 레이싱 랩타임 자동 기록기 (LMU · 오토모빌리스타2) — 구글시트 연결용 Apps Script v3
+ *
+ * - LMU 기록: 이 파일의 'LMU' 탭 (서킷 + 차량 한 줄). 차량별 탭은 차량탭.gs 가 자동으로 만들어 줌
+ * - 오모빌2 기록: 별도 파일(AMS2_FILE_ID)의 '오모빌2' 탭
+ * - 더 빠른 기록일 때만 그 줄 전체(랩타임 + 세팅)를 바꿈
+ * - '이름 바꾸기' 탭: 게임 속 서킷/차량 이름 → 시트 이름 연결
+ * - '등급기준' 탭: 서킷 + 클래스별 기준 랩타임 (100% = D1, 101% = D2 …)
+ *
+ * 배포: 저장 → [배포] → [배포 관리] → 연필 → 버전 '새 버전' → [배포]  (웹 앱 / 실행: 나 / 액세스: 모든 사용자)
+ */
+const SECRET = '__SECRET__';
+const AMS2_FILE_ID = '1IQQxOaHezNY6dgQAea2slIuzn-ag1iqn21VS4Sk3Pdg';
+const ALIAS_SHEET = '이름 바꾸기';
+const GRADE_SHEET = '등급기준';
+
+function doGet(e) { return handle_(e.parameter || {}); }
+function doPost(e) {
+  let p = {};
+  try { p = JSON.parse(e.postData.contents); } catch (err) {}
+  return handle_(p);
+}
+
+function out_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function handle_(p) {
+  if (p.secret !== SECRET) return out_({ ok: false, error: '비밀번호가 맞지 않습니다' });
+  const lock = LockService.getScriptLock();
+  lock.waitLock(25000);
+  try {
+    switch (p.action) {
+      case 'ping': return out_(ping_());
+      case 'record': return out_(record_(p));
+      case 'best': return out_(best_(p));
+    }
+    return out_({ ok: false, error: '알 수 없는 요청 — Apps Script 를 새 버전으로 배포했는지 확인하세요' });
+  } catch (err) {
+    return out_({ ok: false, error: String(err && err.message || err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function ping_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let ams2 = null;
+  try { ams2 = SpreadsheetApp.openById(AMS2_FILE_ID).getName(); } catch (e) {}
+  return { ok: true, version: 3, name: ss.getName(), url: ss.getUrl(), ams2: ams2 };
+}
+
+/* ---------- 시트 찾기 ---------- */
+
+function targetSheet_(game) {
+  if (game === 'AMS2') {
+    const sh = SpreadsheetApp.openById(AMS2_FILE_ID).getSheetByName('오모빌2');
+    if (!sh) throw new Error("오모빌2 파일에 '오모빌2' 탭이 없습니다");
+    return sh;
+  }
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('LMU');
+  if (!sh) throw new Error("'LMU' 탭이 없습니다");
+  return sh;
+}
+
+function norm_(s) {
+  return String(s == null ? '' : s).toLowerCase().replace(/[^0-9a-z\u3131-\u318e\uac00-\ud7a3]/g, '');
+}
+
+function bigrams_(s) {
+  const m = {};
+  for (let i = 0; i < s.length - 1; i++) { const g = s.substr(i, 2); m[g] = (m[g] || 0) + 1; }
+  return m;
+}
+function similarity_(a, b) {
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  const A = bigrams_(a), B = bigrams_(b);
+  let inter = 0, na = 0, nb = 0;
+  Object.keys(A).forEach(function (k) { na += A[k]; if (B[k]) inter += Math.min(A[k], B[k]); });
+  Object.keys(B).forEach(function (k) { nb += B[k]; });
+  return 2 * inter / (na + nb);
+}
+
+function aliases_(game, kind) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(ALIAS_SHEET);
+  const map = {};
+  if (!sh || sh.getLastRow() < 2) return map;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 4).getDisplayValues().forEach(function (r) {
+    if ((r[0] === game || r[0] === '' || r[0] === '전체') && r[1] === kind && r[2] && r[3]) map[norm_(r[2])] = r[3];
+  });
+  return map;
+}
+
+/** 이름 목록에서 가장 맞는 이름 찾기: 이름 바꾸기 → 똑같음 → 앞부분 일치(하나뿐일 때) → 오타 수준 비슷함 */
+function matchName_(incoming, candidates, alias) {
+  const list = [].concat(incoming).filter(Boolean);
+  for (let i = 0; i < list.length; i++) {
+    const a = alias[norm_(list[i])];
+    if (a) return a;
+  }
+  const uniq = {};
+  candidates.forEach(function (c) { if (c) uniq[norm_(c)] = c; });
+  for (let i = 0; i < list.length; i++) { const n = norm_(list[i]); if (uniq[n]) return uniq[n]; }
+  for (let i = 0; i < list.length; i++) {
+    const n = norm_(list[i]);
+    const hits = Object.keys(uniq).filter(function (k) { return k.length >= 4 && (n.indexOf(k) === 0 || k.indexOf(n) === 0); });
+    if (hits.length === 1) return uniq[hits[0]];
+  }
+  for (let i = 0; i < list.length; i++) {
+    const n = norm_(list[i]);
+    let best = null, score = 0;
+    Object.keys(uniq).forEach(function (k) { const s = similarity_(n, k); if (s > score) { score = s; best = k; } });
+    if (best && score >= 0.9) return uniq[best];
+  }
+  return null;
+}
+
+/* ---------- 랩타임 ---------- */
+
+function toSec_(v) {
+  if (v === '' || v == null) return null;
+  if (v instanceof Date) return v.getHours() * 3600 + v.getMinutes() * 60 + v.getSeconds() + v.getMilliseconds() / 1000;
+  if (typeof v === 'number') return v < 1 ? v * 86400 : v;
+  const m = String(v).trim().match(/^(?:(\d+):)?(\d+(?:\.\d+)?)$/);
+  if (!m) return null;
+  return (m[1] ? Number(m[1]) * 60 : 0) + Number(m[2]);
+}
+function fmtLap_(sec) {
+  const ms = Math.round(sec * 1000);
+  const m = Math.floor(ms / 60000), s = Math.floor(ms / 1000) % 60, r = ms % 1000;
+  return m + ':' + (s < 10 ? '0' : '') + s + '.' + ('00' + r).slice(-3);
+}
+
+function grade_(game, circuit, cls, sec) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(GRADE_SHEET);
+  if (!sh || sh.getLastRow() < 2) return '';
+  const rows = sh.getRange(2, 1, sh.getLastRow() - 1, 4).getValues();
+  const nc = norm_(circuit), nk = norm_(cls);
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if ((r[0] || 'LMU') !== game) continue;
+    if (norm_(r[1]) !== nc || norm_(r[2]) !== nk) continue;
+    const ref = toSec_(r[3]);
+    if (!ref) return '';
+    return 'D' + Math.max(1, Math.floor((sec / ref - 1) * 100 + 1e-9) + 1);
+  }
+  return '';
+}
+
+/* ---------- 표 구조 ---------- */
+
+function layout_(sh) {
+  const lastCol = sh.getLastColumn();
+  const top = sh.getRange(1, 1, 2, lastCol).getDisplayValues();
+  const groups = [], heads = [];
+  let g = '';
+  for (let c = 0; c < lastCol; c++) {
+    if (top[0][c]) g = top[0][c].trim();
+    groups.push(g);
+    heads.push(String(top[1][c]).trim());
+  }
+  function col(name) { return heads.indexOf(name); }
+  return { lastCol: lastCol, groups: groups, heads: heads, col: col };
+}
+
+function readRows_(sh, L) {
+  const n = Math.max(sh.getLastRow() - 2, 0);
+  if (!n) return [];
+  const vals = sh.getRange(3, 1, n, L.lastCol).getValues();
+  const disp = sh.getRange(3, 1, n, L.lastCol).getDisplayValues();
+  const cC = L.col('서킷'), cK = L.col('클래스'), cV = L.col('차량');
+  let circ = '', cls = '';
+  return vals.map(function (v, i) {
+    const d = disp[i];
+    if (d[cC]) circ = d[cC].trim();
+    if (cK >= 0 && d[cK]) cls = d[cK].trim();
+    return { row: i + 3, circuit: circ, cls: cls, car: String(d[cV]).trim(), ownCircuit: !!d[cC], ownCls: cK >= 0 && !!d[cK], values: v, disp: d };
+  }).filter(function (r) { return r.car || r.ownCircuit; });
+}
+
+function findRow_(rows, circuit, car) {
+  const nc = norm_(circuit), nv = norm_(car);
+  for (let i = 0; i < rows.length; i++) if (norm_(rows[i].circuit) === nc && norm_(rows[i].car) === nv) return rows[i];
+  return null;
+}
+
+function resolve_(p, rows) {
+  const game = p.game === 'AMS2' ? 'AMS2' : 'LMU';
+  const circuits = rows.map(function (r) { return r.circuit; });
+  const circuit = matchName_([p.circuit, p.circuitAlt], circuits, aliases_(game, '서킷')) || p.circuit;
+  const carsHere = rows.filter(function (r) { return norm_(r.circuit) === norm_(circuit); }).map(function (r) { return r.car; });
+  const allCars = rows.map(function (r) { return r.car; });
+  const carAlias = aliases_(game, '차량');
+  const car = matchName_([p.car, p.carAlt], carsHere, carAlias) || matchName_([p.car, p.carAlt], allCars, carAlias) || p.car;
+  return { game: game, circuit: circuit, car: car };
+}
+
+/* ---------- 요청 ---------- */
+
+function best_(p) {
+  const sh = targetSheet_(p.game);
+  const L = layout_(sh);
+  const rows = readRows_(sh, L);
+  const k = resolve_(p, rows);
+  const r = findRow_(rows, k.circuit, k.car);
+  const cL = L.col('베스트랩');
+  return { ok: true, circuit: k.circuit, car: k.car, best: r ? toSec_(r.values[cL]) : null };
+}
+
+function record_(p) {
+  const sec = Number(p.lap);
+  if (!(sec > 0)) return { ok: false, error: '랩타임이 없습니다' };
+  const sh = targetSheet_(p.game);
+  const L = layout_(sh);
+  const rows = readRows_(sh, L);
+  const k = resolve_(p, rows);
+  const cL = L.col('베스트랩');
+  let r = findRow_(rows, k.circuit, k.car);
+  const prev = r ? toSec_(r.values[cL]) : null;
+  if (prev && prev <= sec + 0.0005) {
+    return { ok: true, updated: false, prev: prev, circuit: k.circuit, car: k.car };
+  }
+
+  let newCar = false, rowNum, cls = p.cls || '';
+  if (!r) {
+    newCar = !rows.some(function (x) { return norm_(x.car) === norm_(k.car); });
+    const same = rows.filter(function (x) { return norm_(x.circuit) === norm_(k.circuit); });
+    if (same.length) {
+      const last = same[same.length - 1];
+      sh.insertRowAfter(last.row);
+      rowNum = last.row + 1;
+      sh.getRange(rowNum, 1, 1, L.lastCol).clearContent();
+      // 서킷 사이 굵은 줄은 새 줄 아래로 옮김
+      sh.getRange(last.row, 1, 1, L.lastCol).setBorder(null, null, false, null, null, null);
+      if (L.col('클래스') >= 0 && norm_(last.cls) !== norm_(cls)) sh.getRange(rowNum, L.col('클래스') + 1).setValue(cls);
+    } else {
+      rowNum = Math.max(sh.getLastRow(), 2) + 1;
+      sh.getRange(rowNum, L.col('서킷') + 1).setValue(k.circuit);
+      if (L.col('클래스') >= 0) sh.getRange(rowNum, L.col('클래스') + 1).setValue(cls);
+    }
+    sh.getRange(rowNum, L.col('차량') + 1).setValue(k.car);
+  } else {
+    rowNum = r.row;
+    cls = r.cls || cls;
+  }
+
+  const fields = p.fields || {};
+  const values = [];
+  for (let c = 0; c < L.lastCol; c++) {
+    const h = L.heads[c];
+    if (!h || h === '서킷' || h === '클래스' || h === '차량') { values.push(null); continue; }
+    let v;
+    if (h === '베스트랩') v = fmtLap_(sec);
+    else if (h === '등급') v = grade_(k.game, k.circuit, cls, sec);
+    else if (h === '기록일시') v = p.time || Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm');
+    else if (h === '세션') v = p.session || '';
+    else {
+      const key = L.groups[c] + '|' + h;
+      v = Object.prototype.hasOwnProperty.call(fields, key) ? fields[key]
+        : Object.prototype.hasOwnProperty.call(fields, h) ? fields[h] : '';
+    }
+    values.push(v == null ? '' : v);
+  }
+  // 서킷·클래스·차량 칸은 건드리지 않고 나머지만 씀
+  let start = 0;
+  while (start < values.length) {
+    if (values[start] === null) { start++; continue; }
+    let end = start;
+    while (end + 1 < values.length && values[end + 1] !== null) end++;
+    const chunk = values.slice(start, end + 1);
+    const range = sh.getRange(rowNum, start + 1, 1, chunk.length);
+    range.setNumberFormat('@');
+    range.setValues([chunk.map(function (x) { return String(x); })]);
+    start = end + 1;
+  }
+
+  if (k.game === 'LMU' && newCar) {
+    try { setupLapTabs(); } catch (e) {}
+  }
+  return { ok: true, updated: true, prev: prev, lap: sec, circuit: k.circuit, car: k.car, newCar: newCar, row: rowNum };
+}
+
+/* ---------- 한 번만 실행: 탭 준비 ---------- */
+
+function setupHelperTabs() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let a = ss.getSheetByName(ALIAS_SHEET);
+  if (!a) {
+    a = ss.insertSheet(ALIAS_SHEET);
+    a.getRange(1, 1, 1, 4).setValues([['게임 (LMU / AMS2)', '종류 (서킷 / 차량)', '게임 속 이름', '시트에 쓸 이름']])
+      .setFontWeight('bold').setBackground('#1c2b45').setFontColor('#ffffff');
+    a.setColumnWidths(1, 2, 130); a.setColumnWidths(3, 2, 300); a.setFrozenRows(1);
+  }
+  let g = ss.getSheetByName(GRADE_SHEET);
+  if (!g) {
+    g = ss.insertSheet(GRADE_SHEET);
+    g.getRange(1, 1, 1, 5).setValues([['게임', '서킷', '클래스', '기준 랩 (100% = D1)', '메모']])
+      .setFontWeight('bold').setBackground('#1c2b45').setFontColor('#ffffff');
+    g.setColumnWidth(2, 300); g.setColumnWidths(3, 2, 140); g.setColumnWidth(5, 260); g.setFrozenRows(1);
+    seedGrades_(g);
+  }
+}
+
+/** 지금까지 적힌 등급(D숫자)과 랩타임으로 기준 랩을 거꾸로 추정해 채움 */
+function seedGrades_(g) {
+  const sh = targetSheet_('LMU');
+  const L = layout_(sh);
+  const rows = readRows_(sh, L);
+  const cL = L.col('베스트랩'), cG = L.col('등급');
+  const box = {};
+  rows.forEach(function (r) {
+    const t = toSec_(r.values[cL]);
+    const m = String(r.disp[cG] || '').match(/^D(\d+)$/);
+    if (!t || !m) return;
+    const k = Number(m[1]);
+    const key = r.circuit + '\u0001' + r.cls;
+    const lo = t / (1 + k / 100), hi = t / (1 + (k - 1) / 100);
+    const b = box[key] || { lo: 0, hi: Infinity, n: 0 };
+    b.lo = Math.max(b.lo, lo); b.hi = Math.min(b.hi, hi); b.n++;
+    box[key] = b;
+  });
+  const out = [];
+  Object.keys(box).sort().forEach(function (key) {
+    const b = box[key];
+    if (!(b.hi > b.lo)) return;
+    const parts = key.split('\u0001');
+    out.push(['LMU', parts[0], parts[1], fmtLap_((b.lo + b.hi) / 2), '추정값 (기록 ' + b.n + '개로 계산) — 정확한 값으로 바꿔도 됨']);
+  });
+  if (out.length) g.getRange(2, 1, out.length, 5).setNumberFormat('@').setValues(out);
+}
+
+/** 오모빌2 새 파일: IMPORTRANGE 를 값으로 바꾸고, 원래 파일의 숨긴 '오모빌2' 탭은 지움 */
+function finishAms2Move() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const dst = SpreadsheetApp.openById(AMS2_FILE_ID).getSheetByName('오모빌2');
+  const src = ss.getSheetByName('오모빌2');
+  if (src) {
+    const n = src.getLastRow() - 2, c = src.getLastColumn();
+    const first = dst.getRange(3, 1).getFormula();
+    if (first && /IMPORTRANGE/i.test(first)) {
+      dst.getRange(3, 1).clearContent();
+      if (n > 0) {
+        const vals = src.getRange(3, 1, n, c).getDisplayValues();
+        dst.getRange(3, 1, n, c).setNumberFormat('@').setValues(vals);
+      }
+    }
+    ss.deleteSheet(src);
+  }
+}

@@ -1,0 +1,29 @@
+name: build-exe
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q laplogger
+      - run: python tests/test_logic.py
+      - run: pyinstaller --noconfirm --onefile --windowed --name LMU_LapLogger --icon assets/icon.ico --add-data "laplogger/vendor/LICENSE-pyLMUSharedMemory.txt;." run.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LMU_LapLogger
+          path: dist/LMU_LapLogger.exe
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: LMU_LapLogger build ${{ github.run_number }}
+          files: dist/LMU_LapLogger.exe

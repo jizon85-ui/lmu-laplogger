@@ -1,0 +1,87 @@
+"""Settings stored in %APPDATA%\\LMU_LapLogger."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import asdict, dataclass
+
+APP_NAME = "LMU_LapLogger"
+APP_TITLE = "랩타임 자동 기록기"
+VERSION = "3.0.0"
+
+
+def data_dir() -> str:
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    path = os.path.join(base, APP_NAME)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def config_path() -> str:
+    return os.path.join(data_dir(), "config.json")
+
+
+def pending_path() -> str:
+    return os.path.join(data_dir(), "pending.json")
+
+
+def log_path() -> str:
+    return os.path.join(data_dir(), "laplogger.log")
+
+
+@dataclass
+class Config:
+    url: str = ""
+    secret: str = ""
+    start_hidden: bool = False
+
+    @classmethod
+    def load(cls) -> "Config":
+        try:
+            with open(config_path(), encoding="utf-8") as f:
+                data = json.load(f)
+            return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        except (OSError, json.JSONDecodeError, TypeError):
+            return cls()
+
+    def save(self):
+        with open(config_path(), "w", encoding="utf-8") as f:
+            json.dump(asdict(self), f, ensure_ascii=False, indent=2)
+
+
+# ---- Windows autostart (HKCU Run key)
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def exe_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --tray'
+    return f'"{sys.executable}" "{os.path.abspath(sys.argv[0])}" --tray'
+
+
+def autostart_enabled() -> bool:
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def set_autostart(on: bool):
+    if sys.platform != "win32":
+        return
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, exe_command())
+        else:
+            try:
+                winreg.DeleteValue(k, APP_NAME)
+            except OSError:
+                pass
