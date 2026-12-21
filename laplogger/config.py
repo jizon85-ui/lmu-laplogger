@@ -36,6 +36,7 @@ class Config:
     url: str = ""
     secret: str = ""
     start_hidden: bool = False
+    sound: bool = True
 
     @classmethod
     def load(cls) -> "Config":
