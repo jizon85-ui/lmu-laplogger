@@ -104,6 +104,13 @@ check(split('AMS2', 'circuit', 'Nurburgring (Nordschleife)', 'Nurburgring (Nords
 check(split('AMS2', 'car', 'McLaren 720S GT3', 'McLaren 720S GT3 Evo'), 'AMS2 Evo is another car');
 check(split('AMS2', 'car', 'Mercedes-AMG GT3', 'Mercedes-AMG GT4'), 'GT4 is not GT3');
 check(split('AMS2', 'car', 'Aston Martin Vantage GTE', 'Aston Martin Vantage GT3'), 'GTE is not GT3');
+check(split('AMS2', 'car', 'Formula Trainer', 'Formula Trainer Advanced') && split('AMS2', 'car', 'Formula Trainer Advanced', 'Formula Trainer'), 'AMS2 names with the same start stay apart, both ways');
+check(split('AMS2', 'circuit', 'Interlagos', 'Interlagos (Grand Prix)'), 'also for circuits');
+check(split('AMS2', 'circuit', 'Autodromo Nelson Piquet (Grand Prix A)', 'Autodromo Nelson Piquet (Grand Prix B)'), 'one letter apart is not a typo in AMS2');
+s = server({ ams2: [row('인터라고스 (GP)', 'Formula Trainer', '1:42.000')] });
+check(s.post(rec({ game: 'AMS2', circuit: 'Interlagos (GP)', circuitAlt: '인터라고스 (gp)', car: 'formula trainer' })).updated, 'AMS2 still links the same name in either language');
+s = server({ ams2: [row('Spa', 'F-Trainer', '1:42.000')], alias: [['AMS2', '차량', 'Formula Trainer', 'F-Trainer']] });
+check(s.post(rec({ game: 'AMS2', circuit: 'Spa', car: 'Formula Trainer' })).car === 'F-Trainer', 'AMS2 alias tab still works');
 check(!split('LMU', 'circuit', 'Autodromo Jose Carlos Pace', 'Autódromo José Carlos Pace'), 'accents are ignored');
 s = server({ lmu: [row('Fuji Speedway', 'BMW M4', '1:42.000')], alias: [['LMU', '서킷', 'Fuji Speedway Classic', 'Fuji Speedway']] });
 check(s.post(rec({ circuit: 'Fuji Speedway Classic' })).circuit === 'Fuji Speedway', 'a line in the alias tab wins');

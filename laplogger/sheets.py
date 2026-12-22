@@ -59,6 +59,16 @@ def call(url: str, secret: str, payload: dict, timeout: float = 30.0) -> dict:
     return out
 
 
+def same_lap(item: dict, res: dict) -> bool:
+    """The sheet's record is this very lap time (it comes back through text, so not bit for bit equal)."""
+    return bool(res.get("prev")) and abs(res["prev"] - item["lap"]) < 0.0005
+
+
+def already_saved(item: dict, res: dict) -> bool:
+    """An earlier try of this record was saved and only its answer got lost."""
+    return same_lap(item, res) and res.get("time") in (None, "", item.get("time"))
+
+
 class Uploader:
     """Sends records; keeps unsent ones on disk and retries."""
 

@@ -310,6 +310,26 @@ class AMS2Reader:
         self.shm = SharedMemoryReader(ams2_data.AMS2_SHARED_MEMORY_FILE, ams2_data.AMS2SharedMemory)
         self.watch = BestLapWatcher()
         self.stamp = None
+        self.me = None  # (slot, driver name) of the player, see _is_me
+        self.my_car = ("", "")  # car, class
+
+    def _is_me(self, d, idx: int) -> bool:
+        """Is the car on screen the player's own?
+
+        AMS2 publishes the lap times of whichever car is being watched and doesn't say which
+        one is the player's. The first driver seen on track after the main menu is taken to be
+        the player, and stays so until the game goes back to the main menu.
+        """
+        name = text(d.mParticipantInfo[idx].mName)
+        if self.me is None:
+            if d.mGameState != ams2_data.GAME_INGAME_PLAYING:
+                return False
+            self.me = (idx, name)
+        slot, mine = self.me
+        if not (name == mine if name and mine else idx == slot):
+            return False
+        self.me = (idx, name or mine)  # the slot can change between sessions
+        return True
 
     def _read(self):
         """An odd sequence number means the game is in the middle of writing, so look again."""
@@ -323,8 +343,11 @@ class AMS2Reader:
 
     def poll(self, status: Status) -> LapRecord | None:
         d = self._read()
-        if d is None or d.mVersion == 0 or d.mGameState in (ams2_data.GAME_EXITED,):
+        if d is None or d.mVersion == 0 or d.mGameState == ams2_data.GAME_EXITED:
+            self.me = None
             return None
+        if d.mGameState in (ams2_data.GAME_FRONT_END, ams2_data.GAME_FRONT_END_REPLAY):
+            self.me = None
         self.stamp = (d.mSequenceNumber, d.mGameState, d.mCurrentTime)
         status.game, status.connected = self.game, True
         in_car = d.mGameState in (
@@ -346,12 +369,18 @@ class AMS2Reader:
         session = ams2_data.SESSION_NAMES.get(d.mSessionState, "")
         best = float(d.mBestLapTime)
 
-        status.circuit, status.car, status.session = track, car, session
-        status.cls, status.circuit_alt = cls, track_en if track_en != track else ""
+        status.circuit, status.circuit_alt = track, track_en if track_en != track else ""
+        if not self._is_me(d, idx):
+            # keep the watcher as it was, so our own best is still known when we come back
+            if self.me is not None:
+                status.car, status.cls = self.my_car
+                status.session = "관전 중"
+            return None
+        self.my_car = (car, cls)
+        status.car, status.cls, status.session = car, cls, session
         status.session_best = best if best > 0 else 0.0
 
-        # the numbers belong to the car on screen, so watching another driver must not look like our lap
-        key = (track, d.mSessionState, car, idx, text(d.mParticipantInfo[idx].mName))
+        key = (track, d.mSessionState, car)
         if not self.watch.update(key, best):
             return None
 

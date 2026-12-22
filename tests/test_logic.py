@@ -150,9 +150,33 @@ v.mControl = 0
 check(r.poll(games.Status()) is None, "and is not reported when we take over")
 v.mBestLapTime = 120.5
 check(r.poll(games.Status()) is not None, "our next faster lap is")
-a.mParticipantInfo[3].mName = b"Someone"
+a.mParticipantInfo[0].mName, a.mParticipantInfo[3].mName = b"Me", b"Someone"
+r2.poll(games.Status())
 a.mViewedParticipantIndex, a.mBestLapTime = 3, 400.0
-check(r2.poll(games.Status()) is None, "watching another AMS2 driver is not our lap")
+st3 = games.Status()
+check(r2.poll(st3) is None and st3.session == "관전 중" and st3.car == rec2.car and st3.session_best == 0, "watching another AMS2 driver is shown as watching")
+a.mBestLapTime = 390.0
+check(r2.poll(games.Status()) is None, "a new best by the watched driver is not ours")
+a.mSessionState = 5
+check(r2.poll(games.Status()) is None, "not after the session changes either")
+a.mBestLapTime = 380.0
+check(r2.poll(games.Status()) is None, "and not their next one")
+a.mSessionState, a.mViewedParticipantIndex, a.mBestLapTime = 1, 0, 513.235
+check(r2.poll(games.Status()) is None, "back in our car: nothing new")
+a.mBestLapTime = 512.0
+check(r2.poll(games.Status()) is not None, "our own new best is recorded again")
+a.mParticipantInfo[7].mName, a.mViewedParticipantIndex, a.mBestLapTime = b"Me", 7, 511.0
+check(r2.poll(games.Status()) is not None, "also when our slot number changed")
+a.mGameState = ams2_data.GAME_FRONT_END
+r2.poll(games.Status())
+a.mParticipantInfo[0].mName, a.mViewedParticipantIndex, a.mBestLapTime = b"New name", 0, 0.0
+a.mGameState = ams2_data.GAME_INGAME_INMENU_TIME_TICKING
+r2.poll(games.Status())
+check(r2.me is None, "the player isn't guessed from the session menu")
+a.mGameState = ams2_data.GAME_INGAME_PLAYING
+r2.poll(games.Status())
+a.mBestLapTime = 400.0
+check(r2.poll(games.Status()) is not None, "a new event after the main menu starts fresh")
 check(set(f) <= set(p["known"]) and set(p["fields"]) <= set(p["known"]), "every LMU column is declared to the sheet")
 check(set(fx) <= set(p2["known"]), "every AMS2 column is declared to the sheet")
 
@@ -205,6 +229,11 @@ check(error_of("hello") == "SheetError", "a mistyped address is a normal error")
 check(error_of("https://x", "[]") == "SheetError" and error_of("https://x", "<html>") == "SheetError", "odd answers are normal errors")
 check(error_of("https://x", http.client.IncompleteRead(b"")) == "SheetError", "a cut connection is a normal error")
 check(error_of("https://x", '{"ok": false}') == "SheetRejected", "a refusal is told apart")
+
+back = 60 + 40.123  # how the sheet reads "1:40.123"
+check(back != 100.123 and sheets.already_saved({"lap": 100.123, "time": "t"}, {"prev": back, "time": "t"}), "a record whose answer got lost counts as saved")
+check(sheets.same_lap({"lap": 100.123}, {"prev": back}) and not sheets.already_saved({"lap": 100.123, "time": "t"}, {"prev": back, "time": "old"}), "an older equal lap is only a tie")
+check(not sheets.same_lap({"lap": 100.123}, {"prev": 100.122}) and not sheets.same_lap({"lap": 1.0}, {"prev": None}), "a faster or missing record is neither")
 
 seen = []
 sheets.urllib.request.urlopen = answers(lambda b: '{"ok": false, "error": "no AMS2 tab"}' if b["game"] == "AMS2" else '{"ok": true}')

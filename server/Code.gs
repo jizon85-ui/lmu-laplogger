@@ -141,14 +141,13 @@ const LAYOUT_WORDS = [
 function digits_(s) { return s.replace(/[^0-9]/g, ''); }
 
 /** a, b 는 norm_ 을 거친 이름. 붙이면 안 되는 두 이름인지 */
-function different_(a, b, kind, game) {
+function different_(a, b, kind) {
   function oneSided(w) { return (a.indexOf(w) >= 0) !== (b.indexOf(w) >= 0); }
   if (kind === '서킷') return digits_(a) !== digits_(b) || LAYOUT_WORDS.some(oneSided);
-  // 오모빌2 에는 '720S GT3' 와 '720S GT3 Evo' 가 따로 있음. LMU 는 예전 줄임 이름을 그대로 이어 씀
-  return ['gt4', 'gte'].concat(game === 'AMS2' ? ['evo'] : []).some(oneSided);
+  return ['gt4', 'gte'].some(oneSided);
 }
 
-/** 이름 목록에서 가장 맞는 이름 찾기: 이름 바꾸기 → 똑같음 → 앞부분 일치(하나뿐일 때) → 오타 수준 비슷함 */
+/** 이름 목록에서 가장 맞는 이름 찾기: 이름 바꾸기 → 똑같음 → (LMU 만) 앞부분 일치(하나뿐일 때) → 오타 수준 비슷함 */
 function matchName_(incoming, candidates, alias, kind, game) {
   const list = [].concat(incoming).filter(function (x) { return norm_(x); });
   for (let i = 0; i < list.length; i++) {
@@ -158,10 +157,12 @@ function matchName_(incoming, candidates, alias, kind, game) {
   const uniq = {};
   candidates.forEach(function (c) { if (norm_(c)) uniq[norm_(c)] = c; });
   for (let i = 0; i < list.length; i++) { const n = norm_(list[i]); if (uniq[n]) return uniq[n]; }
+  // 오모빌2 에는 앞부분이 같은 다른 차/서킷이 많아서 (Formula Trainer / Formula Trainer Advanced) 여기까지만 봄
+  if (game === 'AMS2') return null;
   for (let i = 0; i < list.length; i++) {
     const n = norm_(list[i]);
     const hits = Object.keys(uniq).filter(function (k) {
-      return Math.min(k.length, n.length) >= 4 && (n.indexOf(k) === 0 || k.indexOf(n) === 0) && !different_(n, k, kind, game);
+      return Math.min(k.length, n.length) >= 4 && (n.indexOf(k) === 0 || k.indexOf(n) === 0) && !different_(n, k, kind);
     });
     if (hits.length === 1) return uniq[hits[0]];
   }
@@ -169,7 +170,7 @@ function matchName_(incoming, candidates, alias, kind, game) {
     const n = norm_(list[i]);
     let best = null, score = 0;
     Object.keys(uniq).forEach(function (k) {
-      if (digits_(n) !== digits_(k) || different_(n, k, kind, game)) return;
+      if (digits_(n) !== digits_(k) || different_(n, k, kind)) return;
       const s = similarity_(n, k);
       if (s > score) { score = s; best = k; }
     });

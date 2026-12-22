@@ -17,7 +17,7 @@ from . import sound
 from .build_info import BUILD
 from .games import GameWatcher, fmt_delta, fmt_lap, grade_for, now_text
 from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, card_image, load_fonts, num_family
-from .sheets import SheetError, Uploader, call
+from .sheets import SheetError, Uploader, already_saved, call, same_lap
 
 log = logging.getLogger(__name__)
 
@@ -574,7 +574,7 @@ class App:
             self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
             self.notify("개인 신기록 저장", f"{lap}  {res.get('circuit')} / {res.get('car')}")
             self._play_after_upload(item, True)
-        elif res.get("prev") == item.get("lap") and res.get("time") == item.get("time"):
+        elif already_saved(item, res):
             # our own earlier try was saved, only its answer got lost
             self.add_log("시트 저장 ", (lap, "hl"))
             self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
@@ -584,7 +584,8 @@ class App:
             self.add_log((str(res["note"]), "bad"))
         else:
             self._play_after_upload(item, False)
-            self.add_log(("시트 기록이 더 빨라서 그대로 둬요 ", "muted"), (fmt_lap(res.get("prev")), "num"))
+            text = "시트 기록과 같은 랩타임이에요 " if same_lap(item, res) else "시트 기록이 더 빨라서 그대로 둬요 "
+            self.add_log((text, "muted"), (fmt_lap(res.get("prev")), "num"))
             self._set_best_from_sheet(item, res.get("prev"), res.get("grade"), res.get("time"))
         self._render()
 
