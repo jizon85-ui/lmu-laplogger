@@ -1,6 +1,7 @@
 """Logic checks that run without the games (CI + local)."""
 
 import ctypes
+import faulthandler
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import time
 
 os.environ["APPDATA"] = tempfile.mkdtemp()  # keep the tests away from real settings
 
+faulthandler.dump_traceback_later(90, exit=True)  # a hang fails with the place it hung
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from laplogger import ams2_data, games  # noqa: E402
@@ -19,7 +21,7 @@ from laplogger.vendor import lmu_data  # noqa: E402
 def check(cond, msg):
     if not cond:
         raise SystemExit("FAIL: " + msg)
-    print("ok -", msg)
+    print("ok -", msg, flush=True)
 
 
 # --- best-lap watcher
@@ -379,6 +381,20 @@ except Exception as e:  # noqa: BLE001
 else:
     from laplogger import app as ui
 
+    if sys.platform == "win32":
+        import winreg
+
+        try:
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, config.RUN_KEY, 0, winreg.KEY_SET_VALUE).Close()
+            print("autostart key: there")
+        except OSError as e:
+            print("autostart key:", e)
+    config.set_autostart = lambda on: None  # leave this computer's own setting alone
+
+    def no_box(title, text, **kw):
+        raise SystemExit(f"FAIL: unexpected message box: {text}")
+
+    ui.messagebox.showwarning = no_box
     root.withdraw()
     web = Sheets(a=OFFLINE, b=OFFLINE, c=OFFLINE)
     conf = config.Config(url=A, secret="a")
@@ -400,10 +416,14 @@ else:
         asked = []
 
         def click():
-            for box in dlg.top.winfo_children() if dlg.top.winfo_exists() else ():
-                if isinstance(box, tk.Toplevel):
-                    asked.append(True)
-                    next(w for w in box.winfo_children() if w.winfo_class().endswith("Button") and w.cget("text") == answer).invoke()
+            if not dlg.top.winfo_exists():
+                return
+            boxes = [w for w in dlg.top.winfo_children() if isinstance(w, tk.Toplevel)]
+            if not boxes:
+                root.after(100, click)  # not open yet
+            for box in boxes:
+                asked.append(True)
+                next(w for w in box.winfo_children() if w.winfo_class().endswith("Button") and w.cget("text") == answer).invoke()
 
         dlg = ui.SettingsDialog(win)
         dlg.url.delete(0, "end")
