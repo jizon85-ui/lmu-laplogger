@@ -2,26 +2,37 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
+import os
 import ssl
 import threading
 import time
 import urllib.error
 import urllib.request
 
-from .config import Config, pending_path
+from .config import Config, pending_path, write_json
 
 log = logging.getLogger(__name__)
 
 
 class SheetError(Exception):
-    pass
+    """Could not reach the sheet (no internet, wrong address, server busy)."""
+
+
+class SheetRejected(SheetError):
+    """The sheet answered, but refused this request."""
+
+
+WRONG_SECRET = "비밀번호가 맞지 않습니다"  # same text as server/Code.gs
 
 
 def call(url: str, secret: str, payload: dict, timeout: float = 30.0) -> dict:
     if not url:
         raise SheetError("구글시트 연결 주소가 없습니다")
+    if not url.startswith("https://"):
+        raise SheetError("구글시트 웹 앱 주소는 https:// 로 시작해야 합니다")
     body = dict(payload)
     body["secret"] = secret
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -32,22 +43,26 @@ def call(url: str, secret: str, payload: dict, timeout: float = 30.0) -> dict:
             raw = res.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         raise SheetError(f"구글시트 응답 오류 {e.code}") from e
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
+    except (http.client.InvalidURL, ValueError) as e:
+        raise SheetError("구글시트 웹 앱 주소가 올바르지 않습니다") from e
+    except (OSError, http.client.HTTPException) as e:  # URLError and timeouts are OSErrors
         raise SheetError(f"인터넷 연결 실패: {getattr(e, 'reason', e)}") from e
     try:
         out = json.loads(raw)
-    except json.JSONDecodeError as e:
+        if not isinstance(out, dict):
+            raise ValueError("not an object")
+    except ValueError as e:
         hint = "웹 앱 주소가 맞는지, 액세스가 '모든 사용자'로 배포됐는지 확인하세요"
         raise SheetError(f"구글시트가 이상한 답을 보냈습니다 ({hint})") from e
     if not out.get("ok"):
-        raise SheetError(out.get("error") or "알 수 없는 오류")
+        raise SheetRejected(out.get("error") or "알 수 없는 오류")
     return out
 
 
 class Uploader:
-    """Sends records in order; keeps unsent ones on disk and retries."""
+    """Sends records; keeps unsent ones on disk and retries."""
 
-    RETRY_SECONDS = 30
+    RETRY_SECONDS = (30, 60, 120, 300)  # wait a little longer after each failed round
 
     def __init__(self, config: Config, on_result):
         self.config = config
@@ -63,14 +78,20 @@ class Uploader:
         try:
             with open(pending_path(), encoding="utf-8") as f:
                 data = json.load(f)
-            return data if isinstance(data, list) else []
-        except (OSError, json.JSONDecodeError):
+        except OSError:
             return []
+        except ValueError:
+            log.exception("pending.json is damaged; kept as pending.json.bad")
+            try:
+                os.replace(pending_path(), pending_path() + ".bad")
+            except OSError:
+                pass
+            return []
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
 
     def _save(self):
         try:
-            with open(pending_path(), "w", encoding="utf-8") as f:
-                json.dump(self.queue, f, ensure_ascii=False, indent=1)
+            write_json(pending_path(), self.queue)
         except OSError:
             log.exception("pending save failed")
 
@@ -91,24 +112,48 @@ class Uploader:
         self.stop = True
         self.wake.set()
 
-    def _run(self):
-        while not self.stop:
-            with self.lock:
-                item = self.queue[0] if self.queue else None
-            if item is None:
-                self.wake.wait()
-                self.wake.clear()
-                continue
+    def _send_round(self) -> bool:
+        """Try every queued record once. False if something is still waiting.
+
+        A record the sheet refuses (say, the AMS2 file is missing) stays queued but doesn't
+        hold up the others.
+        """
+        with self.lock:
+            items = list(self.queue)
+        clean = True
+        for item in items:
+            if self.stop:
+                return False
             try:
                 res = call(self.config.url, self.config.secret, item)
-            except SheetError as e:
+            except SheetRejected as e:
+                clean = False
                 self.on_result(item, None, str(e))
-                self.wake.wait(self.RETRY_SECONDS)
-                self.wake.clear()
+                if str(e) == WRONG_SECRET:  # the rest would be refused too
+                    break
                 continue
+            except Exception as e:  # noqa: BLE001 - this thread must survive anything
+                if not isinstance(e, SheetError):
+                    log.exception("upload failed")
+                self.on_result(item, None, str(e))
+                return False
             with self.lock:
-                if self.queue and self.queue[0] is item:
-                    self.queue.pop(0)
+                self.queue = [x for x in self.queue if x is not item]
                 self._save()
             self.on_result(item, res, None)
             time.sleep(0.2)
+        return clean
+
+    def _run(self):
+        failed = 0
+        while not self.stop:
+            self.wake.clear()
+            if not self.pending() or not self.config.url:
+                self.wake.wait()
+                failed = 0
+                continue
+            if self._send_round():
+                failed = 0
+                continue
+            woken = self.wake.wait(self.RETRY_SECONDS[min(failed, len(self.RETRY_SECONDS) - 1)])
+            failed = 0 if woken else failed + 1

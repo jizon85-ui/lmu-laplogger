@@ -1,8 +1,14 @@
 """Logic checks that run without the games (CI + local)."""
 
 import ctypes
+import io
+import json
 import os
 import sys
+import tempfile
+import time
+
+os.environ["APPDATA"] = tempfile.mkdtemp()  # keep the tests away from real settings
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -133,6 +139,97 @@ check(st2.key() == ("AMS2", st2.circuit, st2.car) and games.Status().key() is No
 check(games.fmt_delta(0.675) == "+0.675" and games.fmt_delta(-0.3114) == "−0.311" and games.fmt_delta(-61.2) == "−61.200", "lap gap format")
 check(games.grade_for(239.24, 234.55) == "D2" and games.grade_for(234.0, 234.55) == "D1" and games.grade_for(236.9, 234.55) == "D2", "grade from reference lap")
 check(games.grade_for(240.0, None) == "" and games.grade_for(0, 234.55) == "", "no grade without reference")
+
+# --- who is driving
+v.mControl, v.mBestLapTime = 2, 121.0
+check(r.poll(games.Status()) is None, "a teammate's or AI's lap in our car is not ours")
+v.mControl = 0
+check(r.poll(games.Status()) is None, "and is not reported when we take over")
+v.mBestLapTime = 120.5
+check(r.poll(games.Status()) is not None, "our next faster lap is")
+a.mParticipantInfo[3].mName = b"Someone"
+a.mViewedParticipantIndex, a.mBestLapTime = 3, 400.0
+check(r2.poll(games.Status()) is None, "watching another AMS2 driver is not our lap")
+check(set(f) <= set(p["known"]) and set(p["fields"]) <= set(p["known"]), "every LMU column is declared to the sheet")
+check(set(fx) <= set(p2["known"]), "every AMS2 column is declared to the sheet")
+
+# --- LMU left open (or frozen) while AMS2 is being driven
+gw = games.GameWatcher()
+gw.readers = [r, r2]
+gw.poll()
+check(gw.status.game in ("LMU", "AMS2"), "a game is shown")
+for k in ("LMU", "AMS2"):
+    gw._stamps[k] = (gw._stamps[k][0], time.monotonic() - 60)
+a.mSequenceNumber += 2
+gw.poll()
+check(gw.status.game == "AMS2", "the game that is moving wins over a frozen one")
+a.mBestLapTime = 399.0
+check([x.game for x in gw.poll()] == ["AMS2"], "its laps are recorded")
+
+# --- settings and unsent records on disk
+from laplogger import config, sheets  # noqa: E402
+
+config.Config(url="https://x", sound_index=3).save()
+check(config.Config.load().sound_index == 3, "settings survive a restart")
+for bad in ("[1]", "{", '{"url": 5, "secret": "s"}'):
+    with open(config.config_path(), "w", encoding="utf-8") as fh:
+        fh.write(bad)
+    check(config.Config.load().url == "", f"damaged settings file {bad!r} doesn't stop the app")
+
+
+def answers(body):
+    def fake(req, timeout=None, context=None):
+        out = body(json.loads(req.data)) if callable(body) else body
+        if isinstance(out, Exception):
+            raise out
+        return io.BytesIO(out.encode())
+    return fake
+
+
+def error_of(url, body=""):
+    sheets.urllib.request.urlopen = answers(body)
+    try:
+        sheets.call(url, "s", {})
+    except sheets.SheetError as e:
+        return type(e).__name__
+    return None
+
+
+import http.client  # noqa: E402
+
+real_urlopen = sheets.urllib.request.urlopen
+check(error_of("hello") == "SheetError", "a mistyped address is a normal error")
+check(error_of("https://x", "[]") == "SheetError" and error_of("https://x", "<html>") == "SheetError", "odd answers are normal errors")
+check(error_of("https://x", http.client.IncompleteRead(b"")) == "SheetError", "a cut connection is a normal error")
+check(error_of("https://x", '{"ok": false}') == "SheetRejected", "a refusal is told apart")
+
+seen = []
+sheets.urllib.request.urlopen = answers(lambda b: '{"ok": false, "error": "no AMS2 tab"}' if b["game"] == "AMS2" else '{"ok": true}')
+up = sheets.Uploader(config.Config(url="https://x"), lambda *x: seen.append(x))
+up.add({"game": "AMS2"})
+up.add({"game": "LMU"})
+end = time.monotonic() + 5
+while time.monotonic() < end and not any(x[1] for x in seen):
+    time.sleep(0.02)
+check(any(x[0]["game"] == "LMU" and x[1] for x in seen), "a refused AMS2 record doesn't block LMU records")
+time.sleep(0.1)
+check(up.queue == [{"game": "AMS2"}] and json.load(open(config.pending_path(), encoding="utf-8")) == up.queue, "the refused one is kept on disk")
+up.close()
+sheets.urllib.request.urlopen = real_urlopen
+
+# --- real shared memory (Windows only)
+if sys.platform == "win32":
+    import mmap
+
+    from laplogger.shm import SharedMemoryReader
+
+    block = mmap.mmap(-1, size, "laplogger_test")
+    block[: size] = bytes(a)
+    sr = SharedMemoryReader("laplogger_test", ams2_data.AMS2SharedMemory)
+    check(sr.read().mCarName == b"McLaren 720S GT3 Evo", "shared memory is read")
+    block.close()
+    check(sr.read() is None, "a game that closed is noticed")
+
 from laplogger import theme  # noqa: E402
 
 check(any(f.endswith(".ttf") for f in os.listdir(theme.asset_dir("fonts"))), "number font bundled")

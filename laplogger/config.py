@@ -9,7 +9,18 @@ from dataclasses import asdict, dataclass
 
 APP_NAME = "LMU_LapLogger"
 APP_TITLE = "랩타임 자동 기록기"
-VERSION = "3.0.0"
+VERSION = "3.1.0"
+SERVER_VERSION = 4  # server/Code.gs ping version this app expects
+
+
+def write_json(path: str, data, indent: int = 1):
+    """Write to a temp file and swap it in, so a crash can't leave a half-written file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=indent)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def data_dir() -> str:
@@ -46,13 +57,17 @@ class Config:
         try:
             with open(config_path(), encoding="utf-8") as f:
                 data = json.load(f)
-            return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
-        except (OSError, json.JSONDecodeError, TypeError):
+        except (OSError, ValueError):
             return cls()
+        out = cls()
+        if isinstance(data, dict):
+            for name in cls.__dataclass_fields__:
+                if type(data.get(name)) is type(getattr(out, name)):  # skip missing or damaged values
+                    setattr(out, name, data[name])
+        return out
 
     def save(self):
-        with open(config_path(), "w", encoding="utf-8") as f:
-            json.dump(asdict(self), f, ensure_ascii=False, indent=2)
+        write_json(config_path(), asdict(self), indent=2)
 
 
 # ---- Windows autostart (HKCU Run key)

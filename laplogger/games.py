@@ -42,6 +42,7 @@ class LapRecord:
             "session": self.session,
             "time": self.time,
             "fields": self.fields,
+            "known": known_columns(self.game),
         }
 
 
@@ -127,7 +128,12 @@ for _i in range(1, 5):
     LMU_SESSIONS[_i + 9] = f"레이스{_i}"
 LMU_SESSIONS[9] = "워밍업"
 
-LMU_REST = "http://localhost:6397/rest/garage/getPlayerGarageData"
+# 127.0.0.1 first: on Windows "localhost" tries IPv6 first and can waste about 2 seconds
+LMU_REST = (
+    "http://127.0.0.1:6397/rest/garage/getPlayerGarageData",
+    "http://localhost:6397/rest/garage/getPlayerGarageData",
+)
+_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never send this through a proxy
 
 # (sheet group, sheet header) -> garage key
 G_TIRE, G_AERO, G_BRAKE, G_ELEC = "타이어", "공력", "브레이크", "전자장비(차고)"
@@ -175,13 +181,15 @@ def garage_value(entry) -> str:
 
 
 def fetch_lmu_garage(timeout: float = 2.0) -> dict:
-    try:
-        with urllib.request.urlopen(LMU_REST, timeout=timeout) as res:
-            data = json.loads(res.read().decode("utf-8", "replace"))
-        return data if isinstance(data, dict) else {}
-    except Exception as e:  # noqa: BLE001 - game may be loading / API off
-        log.info("LMU garage API: %s", e)
-        return {}
+    for url in LMU_REST:
+        try:
+            with _LOCAL.open(url, timeout=timeout) as res:
+                data = json.loads(res.read().decode("utf-8", "replace"))
+            if isinstance(data, dict) and data:
+                return data
+        except Exception as e:  # noqa: BLE001 - game may be loading / API off
+            log.info("LMU garage API %s: %s", url, e)
+    return {}
 
 
 def lmu_garage_fields(garage: dict) -> dict:
@@ -214,6 +222,7 @@ class LMUReader:
     def __init__(self):
         self.shm = SharedMemoryReader(lmu_data.LMUConstants.LMU_SHARED_MEMORY_FILE, lmu_data.LMUObjectOut)
         self.watch = BestLapWatcher()
+        self.stamp = None  # changes while the game is running
 
     def poll(self, status: Status) -> LapRecord | None:
         d = self.shm.read()
@@ -221,6 +230,7 @@ class LMUReader:
             return None
         sc = d.scoring.scoringInfo
         tel = d.telemetry
+        self.stamp = (sc.mCurrentET, sc.mTimeOfDay, tel.telemInfo[0].mElapsedTime)
         n = min(max(sc.mNumVehicles, 0), lmu_data.LMUConstants.MAX_MAPPED_VEHICLES)
         player = None
         for v in d.scoring.vehScoringInfo[:n]:
@@ -251,6 +261,9 @@ class LMUReader:
         key = (track, sc.mSession, entry, model)
         if not self.watch.update(key, best):
             return None
+        if player.mControl in (1, 2, 3):  # AI, a teammate or a replay is driving this car
+            log.info("best lap %s ignored: not driven by the player (control %s)", fmt_lap(best), player.mControl)
+            return None
 
         fields = {
             f"{G_LIVE}|TC": str(t.mTC),
@@ -268,9 +281,6 @@ class LMUReader:
             game=self.game, circuit=track, car=car, car_alt=entry if model else "",
             cls=cls, lap=best, session=session, time=now_text(), fields=fields,
         )
-
-    def close(self):
-        self.shm.close()
 
 
 # ---------------------------------------------------------------- AMS2
@@ -293,11 +303,23 @@ class AMS2Reader:
     def __init__(self):
         self.shm = SharedMemoryReader(ams2_data.AMS2_SHARED_MEMORY_FILE, ams2_data.AMS2SharedMemory)
         self.watch = BestLapWatcher()
+        self.stamp = None
+
+    def _read(self):
+        """An odd sequence number means the game is in the middle of writing, so look again."""
+        d = self.shm.read()
+        for _ in range(3):
+            if d is None or not d.mSequenceNumber & 1:
+                break
+            time.sleep(0.002)
+            d = self.shm.read()
+        return d
 
     def poll(self, status: Status) -> LapRecord | None:
-        d = self.shm.read()
+        d = self._read()
         if d is None or d.mVersion == 0 or d.mGameState in (ams2_data.GAME_EXITED,):
             return None
+        self.stamp = (d.mSequenceNumber, d.mGameState, d.mCurrentTime)
         status.game, status.connected = self.game, True
         in_car = d.mGameState in (
             ams2_data.GAME_INGAME_PLAYING, ams2_data.GAME_INGAME_PAUSED, ams2_data.GAME_INGAME_INMENU_TIME_TICKING,
@@ -322,7 +344,8 @@ class AMS2Reader:
         status.cls, status.circuit_alt = cls, track_en if track_en != track else ""
         status.session_best = best if best > 0 else 0.0
 
-        key = (track, d.mSessionState, car)
+        # the numbers belong to the car on screen, so watching another driver must not look like our lap
+        key = (track, d.mSessionState, car, idx, text(d.mParticipantInfo[idx].mName))
         if not self.watch.update(key, best):
             return None
 
@@ -351,36 +374,56 @@ class AMS2Reader:
             car=car, cls=cls, lap=best, session=session, time=now_text(), fields=fields,
         )
 
-    def close(self):
-        self.shm.close()
+
+AMS2_COLUMNS = [
+    "브레이크 바이어스(앞%)", "ABS", "TC", "ERS 모드", "컴파운드", "공기압 앞(kPa·주행 중)", "공기압 뒤(kPa·주행 중)",
+    "윙 앞/뒤(0~1)", "연료(L)", "탱크(L)", "기온(℃)", "노면(℃)", "비",
+]
+LMU_COLUMNS = [
+    *(f"{G_LIVE}|{h}" for h in ("TC", "TC Slip", "TC Cut", "ABS", "모터맵")),
+    "브레이크 바이어스(앞%)", "ARB 앞/뒤", "타이어", "연료(L)", "3rd 스프링 앞/뒤", "그 밖의 세팅",
+    *(h for h, _ in LMU_GARAGE_COLUMNS),
+]
+
+
+def known_columns(game: str) -> list[str]:
+    """Every sheet column the app fills. The sheet leaves other columns (e.g. your own notes) alone."""
+    return AMS2_COLUMNS if game == "AMS2" else LMU_COLUMNS
 
 
 class GameWatcher:
     """Polls every supported game and returns the active one's status + new laps."""
 
+    LIVE_SECONDS = 5.0
+
     def __init__(self):
         self.readers = [LMUReader(), AMS2Reader()]
         self.status = Status()
+        self._stamps: dict = {}  # game -> (last stamp, when it last changed)
+
+    def _is_live(self, reader) -> bool:
+        now = time.monotonic()
+        old = self._stamps.get(reader.game)
+        if old is None or old[0] != reader.stamp:
+            self._stamps[reader.game] = old = (reader.stamp, now)
+        return now - old[1] < self.LIVE_SECONDS
 
     def poll(self) -> list[LapRecord]:
-        records = []
-        st = Status()
+        """Reads every game. If two look open, the one whose data is moving is shown."""
+        records, found = [], []
         for r in self.readers:
+            st = Status()
             try:
                 rec = r.poll(st)
             except Exception:  # noqa: BLE001
                 log.exception("%s read failed", r.game)
-                rec = None
+                continue
             if rec:
                 records.append(rec)
             if st.connected:
-                break
-        self.status = st
+                found.append(((self._is_live(r), bool(st.circuit), st.game == self.status.game), st))
+        self.status = max(found, key=lambda f: f[0])[1] if found else Status()
         return records
-
-    def close(self):
-        for r in self.readers:
-            r.close()
 
 
 def fmt_lap(sec: float | None) -> str:

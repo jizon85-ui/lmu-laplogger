@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import logging.handlers
 import queue
 import sys
 import threading
@@ -13,6 +14,7 @@ from tkinter import messagebox, ttk
 
 from . import config as cfg
 from . import sound
+from .build_info import BUILD
 from .games import GameWatcher, fmt_delta, fmt_lap, grade_for, now_text
 from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, card_image, load_fonts, num_family
 from .sheets import SheetError, Uploader, call
@@ -160,10 +162,19 @@ class App:
         # sheet's all-time best for the circuit + car being driven
         self.best_key = None
         self.best = {"state": "idle"}
+        self._best_changed = False  # self.best got a newer lap since the last question to the sheet
+        self._best_asked = 0.0
         self._sound_after_upload: set = set()  # laps whose sound waits for the sheet's answer
+        self.sheet_ok = None  # None: checking, True / False: last answer
+        self.sheet_url = ""
+        self._sheet_checked = 0.0
+        self._old_server_told = False
+        self._last_error = ""
+        self.settings = None
 
         load_fonts()
         self.root = tk.Tk()
+        self.root.report_callback_exception = lambda *exc: log.error("UI error", exc_info=exc)
         self.root.title(cfg.APP_TITLE)
         self.root.geometry("520x640")
         self.root.minsize(460, 560)
@@ -181,6 +192,7 @@ class App:
 
         threading.Thread(target=self._game_loop, daemon=True).start()
         self._start_tray()
+        self._check_sheet()
         self.root.after(200, self._tick)
         if start_hidden and self.config.url:
             self.root.withdraw()
@@ -267,15 +279,57 @@ class App:
         box.configure(state="disabled")
         log.info("".join(t for t, _ in segs) + (f"  {right[0]}" if right else ""))
 
-    def _refresh_sheet_label(self, extra: str = ""):
+    def _refresh_sheet_label(self):
         if not self.config.url:
             self.v_sheet.set("구글시트 연결 안 됨 → 설정")
             self.l_sheet.configure(fg=AMBER)
             return
         n = self.uploader.pending()
-        txt = f"보내지 못한 기록 {n}개 · 자동 재전송" if n else "구글시트 연결됨"
-        self.v_sheet.set(extra or txt)
-        self.l_sheet.configure(fg=BAD if extra else (AMBER if n else MUTED))
+        if n:
+            txt, color = f"보내지 못한 기록 {n}개 · 자동 재전송", BAD if self.sheet_ok is False else AMBER
+        elif self.sheet_ok is False:
+            txt, color = "구글시트에 연결하지 못했어요", BAD
+        else:
+            txt, color = "구글시트 연결됨" if self.sheet_ok else "구글시트 확인 중…", MUTED
+        self.v_sheet.set(txt)
+        self.l_sheet.configure(fg=color)
+
+    # ------------------------------------------------------------ sheet connection
+    SHEET_RECHECK = 60.0
+
+    def _check_sheet(self):
+        """Ask the sheet if it is there, so a wrong address shows up before the first lap."""
+        self._sheet_checked = time.monotonic()
+        if not self.config.url:
+            return
+        url, secret = self.config.url, self.config.secret
+
+        def work():
+            try:
+                res, err = call(url, secret, {"action": "ping"}), None
+            except SheetError as e:
+                res, err = None, str(e)
+            self.events.put(("ping", (url, res, err)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ping_done(self, url, res, err):
+        if url != self.config.url:
+            return
+        self._sheet_answer(err)
+        if res:
+            self.sheet_url = str(res.get("url") or "")
+            if old_server(res) and not self._old_server_told:
+                self._old_server_told = True
+                self.add_log((OLD_SERVER, "bad"))
+
+    def _sheet_answer(self, err):
+        """Remember whether the sheet is reachable; write each new problem in the list once."""
+        self.sheet_ok = not err
+        if err and err != self._last_error:
+            self.add_log((f"구글시트 연결 문제: {err}", "bad"))
+        self._last_error = err or ""
+        self._refresh_sheet_label()
 
     # ------------------------------------------------------------ loops
     def _game_loop(self):
@@ -292,30 +346,44 @@ class App:
         self.events.put(("upload", (item, res, err)))
 
     def _tick(self):
-        try:
-            while True:
+        while self.running:
+            try:
                 kind, data = self.events.get_nowait()
-                if kind == "status":
-                    self._show_status(data)
-                elif kind == "lap":
-                    self._new_lap(data)
-                elif kind == "upload":
-                    self._upload_done(*data)
-                elif kind == "best":
-                    self._best_loaded(*data)
-        except queue.Empty:
-            pass
+            except queue.Empty:
+                break
+            try:
+                self._handle(kind, data)
+            except Exception:  # noqa: BLE001 - one bad event must not stop the window
+                log.exception("event %s failed", kind)
         if self.running:
+            if (self.sheet_ok is False or not self.sheet_url) and time.monotonic() - self._sheet_checked > self.SHEET_RECHECK:
+                self._check_sheet()
             self.root.after(200, self._tick)
+
+    def _handle(self, kind, data):
+        if kind == "status":
+            self._show_status(data)
+        elif kind == "lap":
+            self._new_lap(data)
+        elif kind == "upload":
+            self._upload_done(*data)
+        elif kind == "best":
+            self._best_loaded(*data)
+        elif kind == "ping":
+            self._ping_done(*data)
+        elif kind == "call":  # work handed over from another thread (tray menu, connection test)
+            data()
 
     # ------------------------------------------------------------ circuit best
     REF_RETRY = 60.0  # seconds between quiet re-asks while the grade reference is missing
+    ERROR_RETRY = 30.0  # and after a failed lookup
 
     def _fetch_best(self, st, quiet: bool = False):
         """Ask the sheet for this circuit + car's record. quiet: keep showing the current value meanwhile."""
         key = st.key()
         self.best_key = key
         self._best_asked = time.monotonic()
+        self._best_changed = False
         if key is None:
             self.best = {"state": "idle"}
             return
@@ -340,18 +408,30 @@ class App:
             return
         if err:
             log.warning("circuit best lookup failed: %s", err)
-            self.best = {"state": "error"}
-        elif res.get("best"):
-            self.best = {"state": "ok", "best": float(res["best"]), "grade": res.get("grade") or "", "time": res.get("time") or ""}
+            if self._best_lap() is None:  # keep a value we already know
+                self.best = {"state": "error"}
+            self._render()
+            return
+        self._sheet_answer(None)
+        sheet_best = float(res["best"]) if res.get("best") else None
+        mine = self._best_lap() if self._best_changed else None
+        if mine and (sheet_best is None or mine < sheet_best):
+            pass  # a lap driven after we asked is faster than this answer
+        elif sheet_best:
+            self.best = {"state": "ok", "best": sheet_best, "grade": res.get("grade") or "", "time": res.get("time") or ""}
         else:
             self.best = {"state": "none"}
-        self.best["ref"] = float(res["ref"]) if res and res.get("ref") else None
+        self.best["ref"] = float(res["ref"]) if res.get("ref") else None
         self._render()
 
     def _set_best_from_sheet(self, item, lap, grade, when):
         key = (item.get("game"), item.get("circuit"), item.get("car"))
         if key != self.best_key or not lap:
             return
+        known = self._best_lap()
+        if known and known < float(lap) - 0.0005:
+            return  # a faster lap is already on its way to the sheet
+        self._best_changed = True
         self.best = {"state": "ok", "best": float(lap), "grade": grade or "", "time": when or "", "ref": self.best.get("ref")}
 
     def _grade(self, sec, stored: str = "") -> str:
@@ -367,8 +447,10 @@ class App:
         if st.key() != self.best_key:
             self._fetch_best(st)
         elif (st.game == "LMU" and self.best.get("state") in ("ok", "none") and not self.best.get("ref")
-              and time.monotonic() - getattr(self, "_best_asked", 0) > self.REF_RETRY):
+              and time.monotonic() - self._best_asked > self.REF_RETRY):
             self._fetch_best(st, quiet=True)  # e.g. the circuit was just linked in the sheet
+        elif self.best.get("state") == "error" and time.monotonic() - self._best_asked > self.ERROR_RETRY:
+            self._fetch_best(st, quiet=True)
         self._render()
 
     def _render(self):
@@ -412,6 +494,8 @@ class App:
             gap = sb - best
             if gap < -0.0005:
                 self.session_card.show(fmt_lap(sb), fmt_delta(gap), "새 기록!", SKY, g)
+            elif gap <= 0.0005:
+                self.session_card.show(fmt_lap(sb), "최고 기록", "이 세션에서 세웠어요", SKY, g)
             else:
                 self.session_card.show(fmt_lap(sb), fmt_delta(gap), "베스트까지", AMBER, g)
         elif sb > 0 and b.get("state") == "none":
@@ -433,9 +517,11 @@ class App:
             pb = rec.lap < best - 0.0005
             self._play(pb)
             if pb:
+                self._best_changed = True
                 self.best = dict(self.best, best=rec.lap, grade="", time=now_text())
         elif state == "none":
             self._play(True)
+            self._best_changed = True
             self.best = {"state": "ok", "best": rec.lap, "grade": "", "time": now_text(), "ref": self.best.get("ref")}
         else:
             self._sound_after_upload.add(self._lap_id(rec.payload()))
@@ -446,8 +532,9 @@ class App:
 
     def _upload_done(self, item, res, err):
         if err:
-            self._refresh_sheet_label(f"보내기 실패: {err}")
+            self._sheet_answer(err)
             return
+        self._sheet_answer(None)
         lap = fmt_lap(item.get("lap"))
         if res.get("updated"):
             prev = res.get("prev")
@@ -462,11 +549,18 @@ class App:
             self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
             self.notify("개인 신기록 저장", f"{lap}  {res.get('circuit')} / {res.get('car')}")
             self._play_after_upload(item, True)
+        elif res.get("prev") == item.get("lap") and res.get("time") == item.get("time"):
+            # our own earlier try was saved, only its answer got lost
+            self.add_log("시트 저장 ", (lap, "hl"))
+            self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
+            self._play_after_upload(item, True)
+        elif res.get("note"):
+            self._play_after_upload(item, False)
+            self.add_log((str(res["note"]), "bad"))
         else:
             self._play_after_upload(item, False)
             self.add_log(("시트 기록이 더 빨라서 그대로 둬요 ", "muted"), (fmt_lap(res.get("prev")), "num"))
             self._set_best_from_sheet(item, res.get("prev"), res.get("grade"), res.get("time"))
-        self._refresh_sheet_label()
         self._render()
 
     def _play(self, pb: bool):
@@ -496,23 +590,43 @@ class App:
     # ------------------------------------------------------------ actions
     def open_sheet(self):
         if not self.config.url:
+            self._show()
             self.open_settings()
             return
+        if self.sheet_url.startswith("https://"):
+            webbrowser.open(self.sheet_url)
+            return
+        url, secret = self.config.url, self.config.secret
 
         def work():
             try:
-                res = call(self.config.url, self.config.secret, {"action": "ping"})
+                res, err = call(url, secret, {"action": "ping"}), None
                 webbrowser.open(res.get("url") or "https://docs.google.com/spreadsheets")
             except SheetError as e:
-                self.events.put(("upload", ({}, None, str(e))))
+                res, err = None, str(e)
+            self.events.put(("ping", (url, res, err)))
 
         threading.Thread(target=work, daemon=True).start()
 
     def open_settings(self):
-        SettingsDialog(self)
+        if self.settings is not None and self.settings.top.winfo_exists():
+            self.settings.top.lift()
+            return
+        self.settings = SettingsDialog(self)
 
-    def show(self):
-        self.root.after(0, self._show)
+    def settings_changed(self):
+        """New address or password: check it and ask for the circuit best again."""
+        self.sheet_ok, self.sheet_url, self._last_error, self._old_server_told = None, "", "", False
+        self._refresh_sheet_label()
+        self._check_sheet()
+        self.uploader.retry_now()
+        if self.status is not None:
+            self._fetch_best(self.status)
+            self._render()
+
+    def later(self, fn):
+        """Run fn on the window's own thread (Tk may only be used from there)."""
+        self.events.put(("call", fn))
 
     def _show(self):
         self.root.deiconify()
@@ -535,7 +649,6 @@ class App:
     def quit(self):
         self.running = False
         self.uploader.close()
-        self.watcher.close()
         if self.tray is not None:
             try:
                 self.tray.stop()
@@ -549,9 +662,9 @@ class App:
         except ImportError:
             return
         menu = pystray.Menu(
-            pystray.MenuItem("창 열기", lambda: self.show(), default=True),
-            pystray.MenuItem("구글시트 열기", lambda: self.open_sheet()),
-            pystray.MenuItem("종료", lambda: self.root.after(0, self.quit)),
+            pystray.MenuItem("창 열기", lambda: self.later(self._show), default=True),
+            pystray.MenuItem("구글시트 열기", lambda: self.later(self.open_sheet)),
+            pystray.MenuItem("종료", lambda: self.later(self.quit)),
         )
         self.tray = pystray.Icon(cfg.APP_NAME, make_icon_image(64), cfg.APP_TITLE, menu)
         self.tray.run_detached()
@@ -560,11 +673,21 @@ class App:
         self.root.mainloop()
 
 
+OLD_SERVER = "구글시트 쪽 코드가 옛 버전이에요. 새 Code.gs를 붙여 넣고 새 버전으로 배포해 주세요"
+
+
+def old_server(ping: dict) -> bool:
+    try:
+        return int(ping.get("version") or 0) < cfg.SERVER_VERSION
+    except (TypeError, ValueError):
+        return True
+
+
 class SettingsDialog:
     def __init__(self, app: App):
         self.app = app
         top = self.top = tk.Toplevel(app.root)
-        top.title("설정")
+        top.title("설정" + (f" · build {BUILD}" if BUILD != "dev" else ""))
         top.configure(bg=BG, padx=16, pady=14)
         top.resizable(False, False)
         top.transient(app.root)
@@ -627,28 +750,40 @@ class SettingsDialog:
                 res = call(url, secret, {"action": "ping"}, timeout=20)
                 ams2 = res.get("ams2")
                 text = f"연결 성공: {res.get('name')}" + (f"\n오모빌2 파일: {ams2}" if ams2 else "\n오모빌2 파일을 찾지 못했어요")
-                ok = True
+                color = SKY
+                if old_server(res):
+                    text, color = f"{text}\n{OLD_SERVER}", AMBER
             except SheetError as e:
-                text, ok = f"연결 실패: {e}", False
-            self.top.after(0, lambda: (self.v_msg.set(text), self.msg.configure(fg=SKY if ok else BAD)))
+                text, color = f"연결 실패: {e}", BAD
+            self.app.later(lambda: self._show_result(text, color))
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _show_result(self, text, color):
+        if self.top.winfo_exists():
+            self.v_msg.set(text)
+            self.msg.configure(fg=color)
+
     def save(self):
         c = self.app.config
+        before = (c.url, c.secret)
         c.url, c.secret = self.url.get().strip(), self.secret.get().strip()
         c.start_hidden = bool(self.v_hidden.get())
         c.sound = bool(self.v_sound.get())
         c.sound_index = max(self.cb_sound.current(), 0)
         c.pb_sound = bool(self.v_pb_sound.get())
         c.pb_sound_index = max(self.cb_pb_sound.current(), 0)
-        c.save()
+        try:
+            c.save()
+        except OSError as e:
+            messagebox.showwarning("설정", f"설정을 저장하지 못했어요: {e}", parent=self.top)
+            return
         try:
             cfg.set_autostart(bool(self.v_auto.get()))
         except OSError as e:
             messagebox.showwarning("자동 실행", f"자동 실행 설정을 못 했어요: {e}", parent=self.top)
-        self.app._refresh_sheet_label()
-        self.app.uploader.retry_now()
+        if (c.url, c.secret) != before:
+            self.app.settings_changed()
         self.top.destroy()
 
 
@@ -657,16 +792,44 @@ def single_instance() -> bool:
         return True
     import ctypes
 
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\LMU_LapLogger_v3")
-    return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW(None, False, "Global\\LMU_LapLogger_v3")
+    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+
+
+def selftest() -> int:
+    """Build the whole window once and leave (run by the release workflow on the finished exe)."""
+    import os
+
+    from .theme import NUM_FAMILY
+
+    app = App(start_hidden=False)
+    problems = []
+
+    def check():
+        if app.num_font != NUM_FAMILY:
+            problems.append("number font not loaded")
+        if not all(os.path.isfile(sound.path(i, pb)) for pb in (False, True) for i in range(5)):
+            problems.append("sounds missing")
+        if app.tray is None:
+            problems.append("no tray icon")
+        app.root.after(500, app.quit)
+
+    app.root.after(1500, check)
+    app.run()
+    log.info("selftest build %s: %s", BUILD, problems or "ok")
+    return 1 if problems else 0
 
 
 def main():
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=[logging.FileHandler(cfg.log_path(), encoding="utf-8")],
+        handlers=[logging.handlers.RotatingFileHandler(cfg.log_path(), maxBytes=1_000_000, backupCount=2, encoding="utf-8")],
     )
+    if "--selftest" in sys.argv:
+        sys.exit(selftest())
+    log.info("start build %s", BUILD)
     if not single_instance():
         root = tk.Tk()
         root.withdraw()
