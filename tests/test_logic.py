@@ -79,12 +79,15 @@ t.mFuel = 13.44
 
 r = games.LMUReader()
 r.shm.read = lambda: d
-games.fetch_lmu_garage = lambda timeout=2.0: garage
+garage_calls = []
+games.fetch_lmu_garage = lambda timeout=2.0: garage_calls.append(1) or garage
 st = games.Status()
 check(r.poll(st) is None and st.circuit.startswith("Bahrain"), "LMU baseline + status")
 v.mBestLapTime = 122.892
 rec = r.poll(games.Status())
 check(rec is not None and abs(rec.lap - 122.892) < 1e-6, "LMU new best detected")
+check(not garage_calls, "a lap is reported before the slow garage lookup")
+rec.complete()
 p = rec.payload()
 check(p["car"] == "McLaren 720S GT3 Evo" and p["carAlt"] == "#59 United Autosports", "LMU car names")
 check(p["session"] == "예선1" and p["cls"] == "LMGT3", "LMU session/class")

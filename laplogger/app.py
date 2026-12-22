@@ -149,7 +149,9 @@ class SessionCard(Card):
 
 
 class App:
-    POLL = 0.25
+    POLL = 0.05  # seconds between looks at the game
+    TICK = 50  # milliseconds between window updates
+    STATUS_EVERY = 1.0  # send an unchanged status this often, for the retry timers
 
     def __init__(self, start_hidden: bool):
         self.config = cfg.Config.load()
@@ -164,7 +166,8 @@ class App:
         self.best = {"state": "idle"}
         self._best_changed = False  # self.best got a newer lap since the last question to the sheet
         self._best_asked = 0.0
-        self._sound_after_upload: set = set()  # laps whose sound waits for the sheet's answer
+        self._sound_after_upload: set = set()  # laps that may still turn out to be a personal best
+        self._completing: list = []  # laps waiting for their garage setup
         self.sheet_ok = None  # None: checking, True / False: last answer
         self.sheet_url = ""
         self._sheet_checked = 0.0
@@ -193,7 +196,7 @@ class App:
         threading.Thread(target=self._game_loop, daemon=True).start()
         self._start_tray()
         self._check_sheet()
-        self.root.after(200, self._tick)
+        self.root.after(self.TICK, self._tick)
         if start_hidden and self.config.url:
             self.root.withdraw()
         elif not self.config.url:
@@ -333,11 +336,15 @@ class App:
 
     # ------------------------------------------------------------ loops
     def _game_loop(self):
+        sent, sent_at = None, 0.0
         while self.running:
             try:
                 for rec in self.watcher.poll():
                     self.events.put(("lap", rec))
-                self.events.put(("status", self.watcher.status))
+                st, now = self.watcher.status, time.monotonic()
+                if st != sent or now - sent_at >= self.STATUS_EVERY:
+                    self.events.put(("status", st))
+                    sent, sent_at = st, now
             except Exception:  # noqa: BLE001
                 log.exception("poll failed")
             time.sleep(self.POLL)
@@ -358,13 +365,15 @@ class App:
         if self.running:
             if (self.sheet_ok is False or not self.sheet_url) and time.monotonic() - self._sheet_checked > self.SHEET_RECHECK:
                 self._check_sheet()
-            self.root.after(200, self._tick)
+            self.root.after(self.TICK, self._tick)
 
     def _handle(self, kind, data):
         if kind == "status":
             self._show_status(data)
         elif kind == "lap":
             self._new_lap(data)
+        elif kind == "send":
+            self._send_lap(data)
         elif kind == "upload":
             self._upload_done(*data)
         elif kind == "best":
@@ -524,11 +533,27 @@ class App:
             self._best_changed = True
             self.best = {"state": "ok", "best": rec.lap, "grade": "", "time": now_text(), "ref": self.best.get("ref")}
         else:
+            # sheet record not known yet: ring now, and celebrate later if the sheet says it was one
+            self._play(False)
             self._sound_after_upload.add(self._lap_id(rec.payload()))
         if not self.config.url:
             self.add_log(("구글시트가 연결되지 않아 기록을 보관만 해요 (설정에서 연결)", "muted"))
-        self.uploader.add(rec.payload())
-        self._refresh_sheet_label()
+        self._completing.append(rec)
+
+        def work():
+            try:
+                rec.complete()
+            except Exception:  # noqa: BLE001 - save the lap even without its setup
+                log.exception("garage setup failed")
+            self.events.put(("send", rec))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _send_lap(self, rec):
+        if any(r is rec for r in self._completing):
+            self._completing = [r for r in self._completing if r is not rec]
+            self.uploader.add(rec.payload())
+            self._refresh_sheet_label()
 
     def _upload_done(self, item, res, err):
         if err:
@@ -577,7 +602,8 @@ class App:
         lid = self._lap_id(item)
         if lid in self._sound_after_upload:
             self._sound_after_upload.discard(lid)
-            self._play(pb)
+            if pb:  # the session sound already played when the lap was set
+                self._play(True)
 
     def _refresh_autostart(self):
         """Keep the autostart entry pointing at this exe, e.g. after it was renamed."""
@@ -648,6 +674,8 @@ class App:
 
     def quit(self):
         self.running = False
+        for rec in list(self._completing):  # keep laps set moments before closing
+            self._send_lap(rec)
         self.uploader.close()
         if self.tray is not None:
             try:

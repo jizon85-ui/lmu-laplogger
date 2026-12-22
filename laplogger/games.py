@@ -28,6 +28,13 @@ class LapRecord:
     fields: dict = field(default_factory=dict)
     circuit_alt: str = ""
     car_alt: str = ""
+    needs_garage: bool = False
+
+    def complete(self):
+        """Add the garage setup. Can take seconds, so the lap is announced before this runs."""
+        if self.needs_garage:
+            self.needs_garage = False
+            self.fields.update(lmu_garage_fields(fetch_lmu_garage()))
 
     def payload(self) -> dict:
         return {
@@ -276,10 +283,9 @@ class LMUReader:
             "타이어": pair(text(t.mFrontTireCompoundName), text(t.mRearTireCompoundName)),
             "연료(L)": num(t.mFuel, 1),
         }
-        fields.update(lmu_garage_fields(fetch_lmu_garage()))
         return LapRecord(
             game=self.game, circuit=track, car=car, car_alt=entry if model else "",
-            cls=cls, lap=best, session=session, time=now_text(), fields=fields,
+            cls=cls, lap=best, session=session, time=now_text(), fields=fields, needs_garage=True,
         )
 
 
@@ -454,6 +460,7 @@ if __name__ == "__main__":  # quick console check
     w = GameWatcher()
     while True:
         for rec in w.poll():
+            rec.complete()
             print(rec.payload())
         print(w.status, end="\r")
         time.sleep(0.5)
