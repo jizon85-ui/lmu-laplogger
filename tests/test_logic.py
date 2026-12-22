@@ -384,11 +384,13 @@ else:
     if sys.platform == "win32":
         import winreg
 
-        try:
-            winreg.OpenKey(winreg.HKEY_CURRENT_USER, config.RUN_KEY, 0, winreg.KEY_SET_VALUE).Close()
-            print("autostart key: there")
-        except OSError as e:
-            print("autostart key:", e)
+        real_key, config.RUN_KEY = config.RUN_KEY, r"Software\LapLoggerTest"  # not there yet, like on a fresh account
+        config.set_autostart(False)
+        check(not config.autostart_enabled(), "autostart off without the registry key")
+        config.set_autostart(True)
+        check(config.autostart_enabled(), "autostart on")
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, config.RUN_KEY)
+        config.RUN_KEY = real_key
     config.set_autostart = lambda on: None  # leave this computer's own setting alone
 
     def no_box(title, text, **kw):
