@@ -17,7 +17,7 @@ from . import sound
 from .build_info import BUILD
 from .games import GameWatcher, fmt_delta, fmt_lap, grade_for, now_text
 from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, card_image, load_fonts, num_family
-from .sheets import SheetError, Uploader, already_saved, call, same_lap
+from .sheets import SheetError, Uploader, already_saved, call, is_held, same_lap
 
 log = logging.getLogger(__name__)
 
@@ -167,7 +167,8 @@ class App:
         self._best_changed = False  # self.best got a newer lap since the last question to the sheet
         self._best_asked = 0.0
         self._sound_after_upload: set = set()  # laps that may still turn out to be a personal best
-        self._completing: list = []  # laps waiting for their garage setup
+        self._completing: list = []  # [record, sheet address, password] of laps waiting for their garage setup
+        self._told: set = set()  # problems with waiting records that are already in the list
         self.sheet_ok = None  # None: checking, True / False: last answer
         self.sheet_url = ""
         self._sheet_checked = 0.0
@@ -287,8 +288,12 @@ class App:
             self.v_sheet.set("구글시트 연결 안 됨 → 설정")
             self.l_sheet.configure(fg=AMBER)
             return
-        n = self.uploader.pending()
-        if n:
+        n, held = self.uploader.pending(), self.uploader.held()
+        if held:
+            txt, color = f"기록 {held}개 보류 중 · 시트 확인 필요", BAD if self.sheet_ok is False else AMBER
+        elif n and n == self.uploader.elsewhere(self.config.url):
+            txt, color = f"이전 시트로 보낼 기록 {n}개 · 자동 재전송", AMBER
+        elif n:
             txt, color = f"보내지 못한 기록 {n}개 · 자동 재전송", BAD if self.sheet_ok is False else AMBER
         elif self.sheet_ok is False:
             txt, color = "구글시트에 연결하지 못했어요", BAD
@@ -349,8 +354,8 @@ class App:
                 log.exception("poll failed")
             time.sleep(self.POLL)
 
-    def _on_upload(self, item, res, err):
-        self.events.put(("upload", (item, res, err)))
+    def _on_upload(self, item, res, err, target):
+        self.events.put(("upload", (item, res, err, target)))
 
     def _tick(self):
         while self.running:
@@ -408,12 +413,12 @@ class App:
                 res, err = call(url, secret, query, timeout=20), None
             except SheetError as e:
                 res, err = None, str(e)
-            self.events.put(("best", (key, res, err)))
+            self.events.put(("best", (url, key, res, err)))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _best_loaded(self, key, res, err):
-        if key != self.best_key:
+    def _best_loaded(self, url, key, res, err):
+        if key != self.best_key or url != self.config.url:  # an answer from the previous sheet is no use
             return
         if err:
             log.warning("circuit best lookup failed: %s", err)
@@ -538,7 +543,7 @@ class App:
             self._sound_after_upload.add(self._lap_id(rec.payload()))
         if not self.config.url:
             self.add_log(("구글시트가 연결되지 않아 기록을 보관만 해요 (설정에서 연결)", "muted"))
-        self._completing.append(rec)
+        self._completing.append([rec, self.config.url, self.config.secret])
 
         def work():
             try:
@@ -550,16 +555,59 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _send_lap(self, rec):
-        if any(r is rec for r in self._completing):
-            self._completing = [r for r in self._completing if r is not rec]
-            self.uploader.add(rec.payload())
-            self._refresh_sheet_label()
+        for entry in self._completing:
+            if entry[0] is rec:
+                self._completing.remove(entry)
+                self.uploader.add(rec.payload(), *entry[1:])
+                self._refresh_sheet_label()
+                return
 
-    def _upload_done(self, item, res, err):
+    def _tell_once(self, key, *lines):
+        """Retries repeat the same answer; write it in the list only the first time."""
+        if key in self._told:
+            return False
+        self._told.add(key)
+        for line in lines:
+            self.add_log(*line)
+        return True
+
+    def _upload_held(self, item, res):
+        lap = fmt_lap(item.get("lap"))
+        name = f"{res.get('circuit') or item.get('circuit')} / {res.get('car') or item.get('car')}"
+        if self._tell_once(  # newest line is on top, so the last one here is read first
+            (self._lap_id(item), res.get("note")),
+            (("시트를 고치면 이 랩을 자동으로 다시 보내요 (5분 안)", "muted"),),
+            ((str(res.get("note") or "시트의 기록을 읽을 수 없어요"), "bad"),),
+            ("저장 보류 ", (lap, "warn"), (f"  {name}", "muted")),
+        ):
+            self.notify("기록 저장 보류", f"{lap}  {name}\n시트의 베스트랩을 읽을 수 없어요. 고치면 자동으로 다시 보내요")
+
+    def _upload_done_elsewhere(self, item, res, err, target):
+        """Answer for a record that was kept for a previous sheet: it says nothing about the sheet in use."""
+        lap = (fmt_lap(item.get("lap")), "hl")
+        if err:
+            self._tell_once((target, err), ((f"이전 시트로 보내지 못했어요: {err}", "bad"),))
+        elif is_held(res):
+            self._upload_held(item, res)
+        else:
+            self._sound_after_upload.discard(self._lap_id(item))
+            if res.get("updated") or already_saved(item, res):
+                self.add_log("이전 시트에 저장 ", lap)
+            else:
+                self.add_log(("이전 시트의 기록이 더 빠르거나 같아서 그대로 둬요 ", "muted"), (fmt_lap(res.get("prev")), "num"))
+        self._refresh_sheet_label()
+
+    def _upload_done(self, item, res, err, target):
+        if target != self.config.url:
+            self._upload_done_elsewhere(item, res, err, target)
+            return
         if err:
             self._sheet_answer(err)
             return
         self._sheet_answer(None)
+        if is_held(res):  # still queued; its sound waits for the final answer too
+            self._upload_held(item, res)
+            return
         lap = fmt_lap(item.get("lap"))
         if res.get("updated"):
             prev = res.get("prev")
@@ -579,9 +627,6 @@ class App:
             self.add_log("시트 저장 ", (lap, "hl"))
             self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
             self._play_after_upload(item, True)
-        elif res.get("note"):
-            self._play_after_upload(item, False)
-            self.add_log((str(res["note"]), "bad"))
         else:
             self._play_after_upload(item, False)
             text = "시트 기록과 같은 랩타임이에요 " if same_lap(item, res) else "시트 기록이 더 빨라서 그대로 둬요 "
@@ -641,6 +686,18 @@ class App:
             return
         self.settings = SettingsDialog(self)
 
+    def waiting_elsewhere(self, url: str) -> int:
+        """Laps not saved yet that belong to a sheet other than this one."""
+        return self.uploader.elsewhere(url) + sum(e[1] not in ("", url) for e in self._completing)
+
+    def switch_sheet(self, before, after, move: bool):
+        """Bind waiting laps after the (address, password) in the settings changed. move: older ones go to the new sheet."""
+        for entry in self._completing:
+            if after[0] and (move or entry[1] in ("", after[0])):
+                entry[1:] = after
+        self.uploader.switch(before, after, move)
+        self._refresh_sheet_label()
+
     def settings_changed(self):
         """New address or password: check it and ask for the circuit best again."""
         self.sheet_ok, self.sheet_url, self._last_error, self._old_server_told = None, "", "", False
@@ -675,7 +732,7 @@ class App:
 
     def quit(self):
         self.running = False
-        for rec in list(self._completing):  # keep laps set moments before closing
+        for rec, *_ in list(self._completing):  # keep laps set moments before closing
             self._send_lap(rec)
         self.uploader.close()
         if self.tray is not None:
@@ -710,6 +767,36 @@ def old_server(ping: dict) -> bool:
         return int(ping.get("version") or 0) < cfg.SERVER_VERSION
     except (TypeError, ValueError):
         return True
+
+
+def ask_waiting_laps(parent, count: int):
+    """What to do with laps of the previous sheet: "keep", "move", or None (cancelled)."""
+    top = tk.Toplevel(parent)
+    top.title("보내지 못한 기록")
+    top.configure(bg=BG, padx=18, pady=16)
+    top.resizable(False, False)
+    top.transient(parent)
+    top.geometry(f"+{parent.winfo_rootx() + 40}+{parent.winfo_rooty() + 40}")
+    answer = []
+
+    def choose(value):
+        answer.append(value)
+        top.destroy()
+
+    tk.Label(top, text=f"이전 시트로 보낼 기록이 {count}개 남아 있어요.\n어떻게 할까요?", bg=BG, fg=FG,
+             font=(UI, 11, "bold"), justify="left", anchor="w").pack(fill="x", pady=(0, 10))
+    for text, note, value in (
+        ("이전 시트에 남기기", "새 시트에는 넣지 않고, 이전 시트로 계속 보내요.", "keep"),
+        ("새 시트로 옮기기", "이 기록을 새 시트에 저장해요. 같은 시트인데 주소만 바뀌었으면 이걸 고르세요.", "move"),
+    ):
+        tk.Button(top, text=text, command=lambda v=value: choose(v), bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG,
+                  relief="flat", borderwidth=0, cursor="hand2", pady=7, font=(UI, 10, "bold")).pack(fill="x", pady=(6, 0))
+        tk.Label(top, text=note, bg=BG, fg=MUTED, font=(UI, 9), justify="left", anchor="w", wraplength=380).pack(fill="x", pady=(3, 4))
+    ttk.Button(top, text="취소", command=top.destroy).pack(anchor="e", pady=(10, 0))
+    top.grab_set()
+    top.focus_set()
+    parent.wait_window(top)
+    return answer[0] if answer else None
 
 
 class SettingsDialog:
@@ -750,8 +837,16 @@ class SettingsDialog:
         self.msg = tk.Label(top, textvariable=self.v_msg, bg=BG, fg=MUTED, font=font, anchor="w", justify="left", wraplength=460)
         self.msg.grid(row=8, column=0, columnspan=2, sticky="we", pady=(10, 4))
 
+        self.old_laps = None
+        n = app.waiting_elsewhere(app.config.url)
+        if n and app.config.url:
+            box = self.old_laps = tk.Frame(top, bg=BG)
+            box.grid(row=9, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            tk.Label(box, text=f"이전 시트로 보낼 기록 {n}개가 남아 있어요", bg=BG, fg=AMBER, font=font).pack(side="left")
+            ttk.Button(box, text="지금 시트로 옮기기", command=self.move_old_laps).pack(side="left", padx=8)
+
         btns = tk.Frame(top, bg=BG)
-        btns.grid(row=9, column=0, columnspan=2, sticky="e", pady=(6, 0))
+        btns.grid(row=10, column=0, columnspan=2, sticky="e", pady=(6, 0))
         ttk.Button(btns, text="연결 테스트", command=self.test).pack(side="left", padx=4)
         ttk.Button(btns, text="저장", command=self.save).pack(side="left", padx=4)
         ttk.Button(btns, text="닫기", command=top.destroy).pack(side="left", padx=4)
@@ -793,10 +888,26 @@ class SettingsDialog:
             self.v_msg.set(text)
             self.msg.configure(fg=color)
 
+    def move_old_laps(self):
+        """Second thoughts about laps that were kept for a previous sheet."""
+        now = (self.app.config.url, self.app.config.secret)
+        self.app.switch_sheet(now, now, move=True)
+        self.old_laps.destroy()
+
     def save(self):
         c = self.app.config
         before = (c.url, c.secret)
-        c.url, c.secret = self.url.get().strip(), self.secret.get().strip()
+        after = (self.url.get().strip(), self.secret.get().strip())
+        move = False
+        waiting = self.app.waiting_elsewhere(after[0])
+        if after[0] and after[0] != before[0] and waiting:
+            choice = ask_waiting_laps(self.top, waiting)
+            if choice is None:  # nothing is changed; back to the settings
+                if self.top.winfo_exists():
+                    self.top.grab_set()
+                return
+            move = choice == "move"
+        c.url, c.secret = after
         c.start_hidden = bool(self.v_hidden.get())
         c.sound = bool(self.v_sound.get())
         c.sound_index = max(self.cb_sound.current(), 0)
@@ -805,13 +916,15 @@ class SettingsDialog:
         try:
             c.save()
         except OSError as e:
+            c.url, c.secret = before  # waiting laps are still bound to the old sheet
             messagebox.showwarning("설정", f"설정을 저장하지 못했어요: {e}", parent=self.top)
             return
         try:
             cfg.set_autostart(bool(self.v_auto.get()))
         except OSError as e:
             messagebox.showwarning("자동 실행", f"자동 실행 설정을 못 했어요: {e}", parent=self.top)
-        if (c.url, c.secret) != before:
+        if after != before:
+            self.app.switch_sheet(before, after, move)
             self.app.settings_changed()
         self.top.destroy()
 
