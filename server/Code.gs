@@ -497,8 +497,8 @@ function record_(p) {
   const prev = r ? lapOf_(r, cL) : null;
   if (r && !prev && /\d/.test(r.disp[cL])) {  // 읽을 수 없는 기록을 느린 랩으로 덮어쓰지 않음
     return {
-      ok: true, updated: false, prev: null, circuit: k.circuit, car: k.car,
-      note: '시트의 베스트랩 "' + r.disp[cL] + '"을 읽을 수 없어 그대로 뒀어요. 1:38.500 처럼 고쳐 주세요'
+      ok: true, updated: false, held: true, prev: null, circuit: k.circuit, car: k.car,  // held: 앱이 이 랩을 지우지 않고 다시 보냄
+      note: '시트의 베스트랩 "' + r.disp[cL] + '"을 읽을 수 없어요. 1:38.500 처럼 고쳐 주세요'
     };
   }
   if (prev && prev <= sec + 0.0005) {

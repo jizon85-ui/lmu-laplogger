@@ -69,14 +69,26 @@ def already_saved(item: dict, res: dict) -> bool:
     return same_lap(item, res) and res.get("time") in (None, "", item.get("time"))
 
 
+def is_held(res: dict) -> bool:
+    """The sheet kept its own record because it can't read it, so this lap must be sent again later.
+
+    Code.gs v4 before `held` was added says so only with a note and no previous lap.
+    """
+    return bool(res.get("held") or (res.get("note") and not res.get("updated") and not res.get("prev")))
+
+
 class Uploader:
-    """Sends records; keeps unsent ones on disk and retries."""
+    """Sends records; keeps unsent ones on disk and retries.
+
+    Each queued entry is {"target": web app address, "secret": its password, "held": bool, "record": payload}.
+    A record only ever goes to its own target. Target "" means no sheet was set up when the lap was driven.
+    """
 
     RETRY_SECONDS = (30, 60, 120, 300)  # wait a little longer after each failed round
 
     def __init__(self, config: Config, on_result):
         self.config = config
-        self.on_result = on_result  # callback(record_payload, result_dict | None, error_text | None)
+        self.on_result = on_result  # callback(record_payload, result_dict | None, error_text | None, target)
         self.queue: list[dict] = self._load()
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -97,7 +109,15 @@ class Uploader:
             except OSError:
                 pass
             return []
-        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+        return [self._entry(x) for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+
+    def _entry(self, x: dict) -> dict:
+        """One entry from disk. Older versions saved the bare payload; those belong to the sheet in use now."""
+        old = not isinstance(x.get("record"), dict)
+        target = "" if old else str(x.get("target") or "")
+        if not target:
+            return {"target": self.config.url, "secret": self.config.secret, "held": False, "record": x if old else x["record"]}
+        return {"target": target, "secret": str(x.get("secret") or ""), "held": bool(x.get("held")), "record": x["record"]}
 
     def _save(self):
         try:
@@ -109,9 +129,38 @@ class Uploader:
         with self.lock:
             return len(self.queue)
 
-    def add(self, payload: dict):
+    def held(self) -> int:
+        """Records waiting for someone to fix a cell in the sheet."""
         with self.lock:
-            self.queue.append(payload)
+            return sum(e["held"] for e in self.queue)
+
+    def elsewhere(self, url: str) -> int:
+        """Records that belong to a sheet other than this one."""
+        with self.lock:
+            return sum(e["target"] not in ("", url) for e in self.queue)
+
+    def add(self, payload: dict, target: str, secret: str):
+        with self.lock:
+            self.queue.append({"target": target, "secret": secret, "held": False, "record": payload})
+            self._save()
+        self.wake.set()
+
+    def switch(self, before: tuple[str, str], after: tuple[str, str], move: bool):
+        """The sheet in use changed from `before` to `after` (address, password).
+
+        Records of other sheets keep their own address unless move is True.
+        """
+        url, secret = after
+        with self.lock:
+            queue = []
+            for e in self.queue:
+                if e["target"] and e["target"] == before[0]:
+                    e["secret"] = before[1]  # the password may have changed since the lap was driven
+                if url and e["target"] != url and (move or not e["target"]):
+                    # a new object, so a send to the old sheet that is under way can't remove it
+                    e = {"target": url, "secret": secret, "held": False, "record": e["record"]}
+                queue.append(e)
+            self.queue = queue
             self._save()
         self.wake.set()
 
@@ -122,35 +171,52 @@ class Uploader:
         self.stop = True
         self.wake.set()
 
+    def _secret(self, entry: dict) -> str:
+        return self.config.secret if entry["target"] == self.config.url else entry["secret"]
+
     def _send_round(self) -> bool:
         """Try every queued record once. False if something is still waiting.
 
-        A record the sheet refuses (say, the AMS2 file is missing) stays queued but doesn't
-        hold up the others.
+        A record the sheet refuses (say, the AMS2 file is missing) or puts on hold (its own
+        record is unreadable) stays queued but doesn't hold up the others. Neither does a
+        sheet that can't be reached hold up the records of another sheet.
         """
         with self.lock:
-            items = list(self.queue)
+            entries = list(self.queue)
         clean = True
-        for item in items:
+        skip = {""}  # targets not worth another try in this round
+        for entry in entries:
             if self.stop:
                 return False
+            target, item = entry["target"], entry["record"]
+            if target in skip:
+                clean = False
+                continue
             try:
-                res = call(self.config.url, self.config.secret, item)
+                res = call(target, self._secret(entry), item)
             except SheetRejected as e:
                 clean = False
-                self.on_result(item, None, str(e))
                 if str(e) == WRONG_SECRET:  # the rest would be refused too
-                    break
+                    skip.add(target)
+                self.on_result(item, None, str(e), target)
                 continue
             except Exception as e:  # noqa: BLE001 - this thread must survive anything
                 if not isinstance(e, SheetError):
                     log.exception("upload failed")
-                self.on_result(item, None, str(e))
-                return False
+                clean = False
+                skip.add(target)
+                self.on_result(item, None, str(e), target)
+                continue
+            held = is_held(res)
             with self.lock:
-                self.queue = [x for x in self.queue if x is not item]
-                self._save()
-            self.on_result(item, res, None)
+                if held:
+                    clean = False
+                    changed, entry["held"] = not entry["held"], True
+                else:
+                    changed, self.queue = True, [x for x in self.queue if x is not entry]
+                if changed:
+                    self._save()
+            self.on_result(item, res, None, target)
             time.sleep(0.2)
         return clean
 

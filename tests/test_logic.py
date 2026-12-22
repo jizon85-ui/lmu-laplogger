@@ -235,18 +235,223 @@ check(back != 100.123 and sheets.already_saved({"lap": 100.123, "time": "t"}, {"
 check(sheets.same_lap({"lap": 100.123}, {"prev": back}) and not sheets.already_saved({"lap": 100.123, "time": "t"}, {"prev": back, "time": "old"}), "an older equal lap is only a tie")
 check(not sheets.same_lap({"lap": 100.123}, {"prev": 100.122}) and not sheets.same_lap({"lap": 1.0}, {"prev": None}), "a faster or missing record is neither")
 
+check(sheets.is_held({"held": True, "updated": False}) and sheets.is_held({"updated": False, "prev": None, "note": "x"}), "a lap on hold is recognised, also from a v4 sheet without the flag")
+check(not any(map(sheets.is_held, ({"updated": True, "note": "x"}, {"updated": False, "prev": 98.5}, {}))), "saved and slower laps are not on hold")
+
+
+class Sheets:
+    """Stand-in web apps by address. `reply[address]` is an answer, an error to raise, or a function of the request."""
+
+    def __init__(self, **reply):
+        self.reply = {f"https://{k}": v for k, v in reply.items()}
+        self.got = []  # (address, password, lap)
+        sheets.urllib.request.urlopen = self
+
+    def __call__(self, req, timeout=None, context=None):
+        body = json.loads(req.data)
+        self.got.append((req.full_url, body["secret"], body.get("lap")))
+        out = self.reply[req.full_url]
+        out = out(body) if callable(out) else out
+        if isinstance(out, Exception):
+            raise out
+        return io.BytesIO(json.dumps(out).encode())
+
+
+def wait(cond):
+    end = time.monotonic() + 5
+    while time.monotonic() < end and not cond():
+        time.sleep(0.02)
+    return cond()
+
+
+def on_disk():
+    with open(config.pending_path(), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def uploader(conf, on_result=lambda *x: None):
+    return sheets.Uploader(conf, on_result)
+
+
+def clear_queue():
+    if os.path.exists(config.pending_path()):
+        os.remove(config.pending_path())
+
+
+A, B = "https://a", "https://b"
+SAVED = {"ok": True, "updated": True}
+HOLD = {"ok": True, "updated": False, "held": True, "prev": None, "note": "can't read it"}
+OFFLINE = OSError("offline")
+
+# refused records
 seen = []
-sheets.urllib.request.urlopen = answers(lambda b: '{"ok": false, "error": "no AMS2 tab"}' if b["game"] == "AMS2" else '{"ok": true}')
-up = sheets.Uploader(config.Config(url="https://x"), lambda *x: seen.append(x))
-up.add({"game": "AMS2"})
-up.add({"game": "LMU"})
-end = time.monotonic() + 5
-while time.monotonic() < end and not any(x[1] for x in seen):
-    time.sleep(0.02)
-check(any(x[0]["game"] == "LMU" and x[1] for x in seen), "a refused AMS2 record doesn't block LMU records")
-time.sleep(0.1)
-check(up.queue == [{"game": "AMS2"}] and json.load(open(config.pending_path(), encoding="utf-8")) == up.queue, "the refused one is kept on disk")
+web = Sheets(a=lambda b: {"ok": False, "error": "no AMS2 tab"} if b["game"] == "AMS2" else SAVED)
+up = uploader(config.Config(url=A, secret="s"), lambda *x: seen.append(x))
+up.add({"game": "AMS2"}, A, "s")
+up.add({"game": "LMU"}, A, "s")
+check(wait(lambda: any(x[0]["game"] == "LMU" and x[1] for x in seen)), "a refused AMS2 record doesn't block LMU records")
+check([e["record"] for e in up.queue] == [{"game": "AMS2"}] and on_disk() == up.queue, "the refused one is kept on disk")
 up.close()
+
+# records on hold
+clear_queue()
+web = Sheets(a=lambda b: HOLD if b["lap"] == 99.0 else SAVED)
+seen = []
+conf = config.Config(url=A, secret="s")
+up = uploader(conf, lambda *x: seen.append(x))
+up.add({"lap": 99.0}, A, "s")
+up.add({"lap": 50.0}, A, "s")
+check(wait(lambda: len(seen) >= 2 and up.pending() == 1), "a lap on hold stays queued and doesn't block others")
+check(up.held() == 1 and on_disk()[0]["held"] and on_disk()[0]["record"] == {"lap": 99.0}, "it is kept on disk as on hold")
+time.sleep(0.4)
+check(sum(x[2] == 99.0 for x in web.got) <= 2, "it is not sent over and over")
+up.close()
+up = uploader(conf)
+check(up.held() == 1, "it survives a restart")
+web.reply[A] = SAVED  # the cell was fixed
+up.retry_now()
+check(wait(lambda: up.pending() == 0) and on_disk() == [], "it is saved and dropped once the sheet can read its record")
+up.close()
+
+# each record belongs to one sheet
+conf = config.Config(url=A, secret="new-a")
+web = Sheets(a=OFFLINE, b=SAVED)
+up = uploader(conf)
+up.add({"lap": 1.0}, A, "old-a")
+check(wait(lambda: web.got), "tried")
+check(up.elsewhere(B) == 1 and up.elsewhere(A) == 0, "laps of another sheet are counted")
+conf.url, conf.secret = B, "b"
+up.switch((A, "new-a"), (B, "b"), move=False)
+up.add({"lap": 2.0}, B, "b")
+check(wait(lambda: (B, "b", 2.0) in web.got and up.pending() == 1), "an unreachable old sheet doesn't block the new one")
+check(on_disk()[0]["target"] == A and on_disk()[0]["secret"] == "new-a", "a kept lap stays bound to its sheet, with that sheet's last password")
+web.reply[A], web.got = SAVED, []
+up.retry_now()
+check(wait(lambda: up.pending() == 0) and web.got == [(A, "new-a", 1.0)], "a kept lap goes to its own sheet only")
+up.close()
+
+conf = config.Config(url=A, secret="a")
+web = Sheets(a=OFFLINE, b=SAVED)
+up = uploader(conf)
+up.add({"lap": 1.0}, A, "a")
+wait(lambda: web.got)
+conf.url, conf.secret = B, "b"
+up.switch((A, "a"), (B, "b"), move=True)
+check(wait(lambda: up.pending() == 0) and (B, "b", 1.0) in web.got, "a moved lap goes to the new sheet")
+up.close()
+
+conf = config.Config(url=A, secret="typo")
+web = Sheets(a=lambda b: SAVED if b["secret"] == "right" else {"ok": False, "error": sheets.WRONG_SECRET})
+up = uploader(conf)
+up.add({"lap": 1.0}, A, "typo")
+wait(lambda: web.got)
+conf.secret = "right"
+up.switch((A, "typo"), (A, "right"), move=False)
+check(wait(lambda: up.pending() == 0), "a corrected password is used for laps already waiting")
+up.close()
+
+conf = config.Config()
+up = uploader(conf)
+up.add({"lap": 1.0}, "", "")
+check(up.elsewhere(B) == 0, "a lap driven before any sheet was set up belongs to none")
+conf.url, conf.secret = B, "b"
+web = Sheets(b=SAVED)
+up.switch(("", ""), (B, "b"), move=False)
+check(wait(lambda: up.pending() == 0) and web.got == [(B, "b", 1.0)], "and goes to the first one that is")
+up.close()
+
+config.write_json(config.pending_path(), [{"action": "record", "lap": 7.0}])  # as saved by build 14 and older
+web = Sheets(a=OFFLINE)
+up = uploader(config.Config(url=A, secret="a"))
+check(up.queue == [{"target": A, "secret": "a", "held": False, "record": {"action": "record", "lap": 7.0}}], "an old pending.json is bound to the sheet in use")
+up.close()
+clear_queue()
+
+# --- the window's side of it (needs Tk and a screen; always there on Windows)
+try:
+    import tkinter as tk
+
+    root = tk.Tk()
+except Exception as e:  # noqa: BLE001
+    if sys.platform == "win32":
+        raise
+    print("skipped - window checks:", e)
+else:
+    from laplogger import app as ui
+
+    root.withdraw()
+    web = Sheets(a=OFFLINE, b=OFFLINE, c=OFFLINE)
+    conf = config.Config(url=A, secret="a")
+    logs, changed = [], []
+    win = ui.App.__new__(ui.App)
+    win.root, win.config, win.uploader = root, conf, uploader(conf)
+    win._completing, win._told, win._sound_after_upload = [], set(), set()
+    win.sheet_ok, win._last_error, win.tray, win.best_key, win.best = True, "", None, None, {"state": "idle"}
+    win.v_sheet, win.l_sheet = tk.StringVar(root), tk.Label(root)
+    win._render = lambda: None
+    win._play = lambda pb: logs.append(f"sound {pb}")
+    win.settings_changed = lambda: changed.append(conf.url)
+    win.add_log = lambda *parts, right=None: logs.append("".join(x if isinstance(x, str) else x[0] for x in parts))
+    lap = {"game": "LMU", "circuit": "Spa", "car": "M4", "lap": 100.0, "time": "t"}
+    targets = lambda: [e["target"] for e in win.uploader.queue]  # noqa: E731
+
+    def change_to(url, answer):
+        """Type a new address in the settings and press save; click `answer` if the question comes up."""
+        asked = []
+
+        def click():
+            for box in dlg.top.winfo_children() if dlg.top.winfo_exists() else ():
+                if isinstance(box, tk.Toplevel):
+                    asked.append(True)
+                    next(w for w in box.winfo_children() if w.winfo_class().endswith("Button") and w.cget("text") == answer).invoke()
+
+        dlg = ui.SettingsDialog(win)
+        dlg.url.delete(0, "end")
+        dlg.url.insert(0, url)
+        root.after(300, click)
+        dlg.save()
+        root.after(400, root.quit)
+        root.mainloop()
+        still_open = bool(dlg.top.winfo_exists())
+        if still_open:
+            dlg.top.destroy()
+        return bool(asked), still_open
+
+    root.deiconify()
+    check(change_to(A, None) == (False, False) and not changed, "saving without a new address asks nothing")
+    win.uploader.add(lap, A, "a")
+    driving = object()
+    win._completing.append([driving, A, "a"])
+    check(win.waiting_elsewhere(B) == 2, "a lap still reading its setup counts too")
+    check(change_to(B, "취소") == (True, True) and conf.url == A and targets() == [A] and not changed, "cancel changes nothing")
+    check(change_to(B, "이전 시트에 남기기") == (True, False) and conf.url == B and changed == [B], "the address is changed after an answer")
+    check(targets() == [A] and win._completing == [[driving, A, "a"]], "keep: laps stay with the old sheet")
+    check("이전 시트로 보낼 기록 1개" in win.v_sheet.get(), "the window says laps wait for the old sheet")
+    check(change_to("https://c", "새 시트로 옮기기") == (True, False) and targets() == ["https://c"] and win._completing[0][1] == "https://c", "move: laps go to the new sheet")
+    win._completing.clear()
+    change_to(A, "이전 시트에 남기기")
+    dlg = ui.SettingsDialog(win)
+    dlg.move_old_laps()
+    dlg.top.destroy()
+    check(targets() == [A], "kept laps can still be moved later from the settings")
+
+    logs.clear()
+    win._sound_after_upload.add(win._lap_id(lap))
+    win._upload_done(lap, HOLD, None, A)
+    n = len(logs)
+    win._upload_done(lap, HOLD, None, A)
+    check(n == 3 and len(logs) == n and not any("sound" in x for x in logs), "a lap on hold is told once, without a sound")
+    win._upload_done(lap, dict(SAVED, prev=101.0), None, A)
+    check("sound True" in logs and any(x.startswith("시트 저장") for x in logs), "and celebrated when it is finally saved")
+    logs.clear()
+    win.sheet_ok, win.best_key, win.best = True, ("LMU", "Spa", "M4"), {"state": "none"}
+    win._upload_done(lap, None, "gone", B)
+    win._upload_done(lap, SAVED, None, B)
+    check(win.sheet_ok and win.best == {"state": "none"} and any("이전 시트에 저장" in x for x in logs), "answers of the old sheet don't touch the one in use")
+    win._best_loaded(B, win.best_key, {"best": 90.0}, None)
+    check(win.best == {"state": "none"}, "a late circuit best from the old sheet is ignored")
+    win.uploader.close()
+    root.destroy()
 sheets.urllib.request.urlopen = real_urlopen
 
 # --- real shared memory (Windows only)
