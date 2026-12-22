@@ -673,7 +673,7 @@ class App:
         self.root.mainloop()
 
 
-OLD_SERVER = "구글시트 쪽 코드가 옛 버전이에요. 새 Code.gs를 붙여 넣고 새 버전으로 배포해 주세요"
+OLD_SERVER = "구글시트 쪽 코드가 옛 버전이에요. 새 Code.gs로 다시 배포해 주세요"
 
 
 def old_server(ping: dict) -> bool:
