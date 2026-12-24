@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 
 os.environ["APPDATA"] = tempfile.mkdtemp()  # keep the tests away from real settings
@@ -341,6 +342,106 @@ conf.url, conf.secret = B, "b"
 up.switch((A, "a"), (B, "b"), move=True)
 check(wait(lambda: up.pending() == 0) and (B, "b", 1.0) in web.got, "a moved lap goes to the new sheet")
 up.close()
+
+# the sheet is switched while a round of three waiting laps is being sent
+SLOWER = {"ok": True, "updated": False, "prev": 0.5, "time": "old"}
+LOST = {"ok": True, "updated": False, "prev": 1.0, "time": "t"}  # an earlier try was saved, its answer got lost
+REFUSED = {"ok": False, "error": "no tab"}
+
+
+class ByHand(sheets.Uploader):
+    """No thread of its own; `before_first` runs when a round has copied the queue but sent nothing yet."""
+
+    before_first = None
+
+    def _run(self):
+        pass
+
+    @property
+    def stop(self):
+        if self.before_first:
+            hook, self.before_first = self.before_first, None
+            hook()
+        return False
+
+    @stop.setter
+    def stop(self, value):
+        pass
+
+
+def three_waiting():
+    config.write_json(config.pending_path(), [{"target": A, "secret": "a", "held": False, "record": {"lap": x, "time": "t"}} for x in (1.0, 2.0, 3.0)])
+    return config.Config(url=A, secret="a")
+
+
+def switched(when, answer=SAVED, move=True, back=False):
+    """Switch A -> B (and back) at `when`: before lap 1 is sent, while it is being sent, or right after its answer.
+
+    `answer` is what A says to lap 1. Returns the laps sent to A and to B, one list per round.
+    """
+    conf = three_waiting()
+    todo, first = [when], [answer]
+
+    def switch(now):
+        if todo != [now]:
+            return
+        todo.clear()
+        conf.url, conf.secret = B, "b"
+        up.switch((A, "a"), (B, "b"), move=move)
+        if back:
+            conf.url, conf.secret = A, "a"
+            up.switch((B, "b"), (A, "a"), move=True)
+
+    def a(body):
+        switch("sending")
+        return first.pop() if first else SAVED
+
+    web = Sheets(a=a, b=SAVED)
+    up = ByHand(conf, lambda *x: switch("answered"))
+    if when == "before":
+        up.before_first = lambda: switch("before")
+    rounds = []
+    for _ in range(2):
+        web.got = []
+        up._send_round()
+        rounds.append(([x[2] for x in web.got if x[0] == A], [x[2] for x in web.got if x[0] == B]))
+        check(all(x[1] == ("a" if x[0] == A else "b") for x in web.got), "each sheet gets its own password")
+    check(up.queue == [] and on_disk() == [], "nothing is left waiting")
+    return rounds
+
+
+ALL, REST = [1.0, 2.0, 3.0], [2.0, 3.0]
+check(switched("before") == [([], []), ([], ALL)], "switched before the first send: everything goes to the new sheet only")
+check(switched("sending") == [([1.0], []), ([], REST)], "switched while lap 1 is sent and saved: only the others go to the new sheet")
+check(switched("answered") == [([1.0], []), ([], REST)], "switched after lap 1 was saved: only the others go to the new sheet")
+check(switched("sending", LOST) == [([1.0], []), ([], REST)], "the old sheet had it already: not sent to the new one")
+for answer, why in ((OFFLINE, "unreachable"), (REFUSED, "refusing"), (HOLD, "holding"), (SLOWER, "keeping a faster lap")):
+    check(switched("sending", answer) == [([1.0], []), ([], ALL)], f"old sheet {why}: the lap under way goes to the new sheet too")
+for when in ("before", "sending", "answered"):
+    check(switched(when, move=False) == [(ALL, []), ([], [])], f"kept laps all stay with the old sheet ({when})")
+check(switched("sending", back=True) == [([1.0], []), (REST, [])], "moved there and back while lap 1 is sent: every lap once")
+check(switched("sending", OFFLINE, back=True) == [([1.0], []), (ALL, [])], "and none lost if that send failed")
+
+# the same with the real thread: the switch comes from another thread while A is still answering
+for answer, to_b in ((SAVED, REST), (OFFLINE, ALL)):
+    conf = three_waiting()
+    asked, go = threading.Event(), threading.Event()
+
+    def slow(body):
+        asked.set()
+        go.wait(5)
+        return answer
+
+    web = Sheets(a=slow, b=SAVED)
+    up = uploader(conf)
+    check(asked.wait(5), "lap 1 is on its way")
+    conf.url, conf.secret = B, "b"
+    up.switch((A, "a"), (B, "b"), move=True)
+    check([e["target"] for e in on_disk()] == [B] * 3, "the move is on disk at once")
+    go.set()
+    check(wait(lambda: up.pending() == 0) and web.got == [(A, "a", 1.0)] + [(B, "b", x) for x in to_b], "threaded: no lap lost or sent twice")
+    up.close()
+clear_queue()
 
 conf = config.Config(url=A, secret="typo")
 web = Sheets(a=lambda b: SAVED if b["secret"] == "right" else {"ok": False, "error": sheets.WRONG_SECRET})
