@@ -90,6 +90,7 @@ class Uploader:
         self.config = config
         self.on_result = on_result  # callback(record_payload, result_dict | None, error_text | None, target)
         self.queue: list[dict] = self._load()
+        self.sending: dict | None = None  # the queued entry being sent now, or what switch() replaced it with
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stop = False
@@ -148,7 +149,8 @@ class Uploader:
     def switch(self, before: tuple[str, str], after: tuple[str, str], move: bool):
         """The sheet in use changed from `before` to `after` (address, password).
 
-        Records of other sheets keep their own address unless move is True.
+        Records of other sheets keep their own address unless move is True. A record whose send
+        is under way moves too, but stays with the old sheet if that turns out to have saved it.
         """
         url, secret = after
         with self.lock:
@@ -157,8 +159,11 @@ class Uploader:
                 if e["target"] and e["target"] == before[0]:
                     e["secret"] = before[1]  # the password may have changed since the lap was driven
                 if url and e["target"] != url and (move or not e["target"]):
-                    # a new object, so a send to the old sheet that is under way can't remove it
-                    e = {"target": url, "secret": secret, "held": False, "record": e["record"]}
+                    # a new object, so a round under way sees that the old one is no longer to be sent
+                    moved = {"target": url, "secret": secret, "held": False, "record": e["record"]}
+                    if e is self.sending:
+                        self.sending = moved
+                    e = moved
                 queue.append(e)
             self.queue = queue
             self._save()
@@ -192,8 +197,13 @@ class Uploader:
             if target in skip:
                 clean = False
                 continue
+            with self.lock:
+                if not any(x is entry for x in self.queue):
+                    continue  # moved to another sheet since this round began; the next round sends it there
+                self.sending = entry
+                secret = self._secret(entry)
             try:
-                res = call(target, self._secret(entry), item)
+                res = call(target, secret, item)
             except SheetRejected as e:
                 clean = False
                 if str(e) == WRONG_SECRET:  # the rest would be refused too
@@ -209,11 +219,14 @@ class Uploader:
                 continue
             held = is_held(res)
             with self.lock:
-                if held:
+                now = self.sending  # not `entry` if it was moved while the sheet was answering
+                if now["target"] != target and not (res.get("updated") or already_saved(item, res)):
+                    changed = clean = False  # the old sheet didn't store it, so the new one gets it
+                elif held:
                     clean = False
-                    changed, entry["held"] = not entry["held"], True
+                    changed, now["held"] = not now["held"], True
                 else:
-                    changed, self.queue = True, [x for x in self.queue if x is not entry]
+                    changed, self.queue = True, [x for x in self.queue if x is not now]
                 if changed:
                     self._save()
             self.on_result(item, res, None, target)
