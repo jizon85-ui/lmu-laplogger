@@ -402,6 +402,104 @@ function regradeLmu() {
   console.log('등급을 다시 매긴 줄: ' + n);
 }
 
+/**
+ * 편집기에서 실행: 이름만 다르게 들어가 둘로 나뉜 같은 차의 LMU 기록을 하나로 합침.
+ * [게임 속 이름, 합칠 시트 이름] 쌍. 같은 서킷에 둘 다 있으면 더 빠른 기록(세팅 포함)을 남김.
+ * '이름 바꾸기' 탭에도 줄을 넣어 다음 기록부터는 처음부터 합친 이름으로 들어가게 함.
+ */
+const MERGE_CARS = [['McLaren 720S LMGT3 Evo', 'McLaren 720s GT3']];
+
+function mergeLmuCars() {
+  withLock_(function () {
+    MERGE_CARS.forEach(function (pair) { mergeLmuCar_(pair[0], pair[1]); });
+  });
+  try { setupLapTabs(); } catch (e) { console.warn('차량 탭 다시 만들기 실패: ' + e); }
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  MERGE_CARS.forEach(function (pair) {
+    const fromTab = ss.getSheetByName(pair[0]);
+    if (fromTab && ss.getSheets().length > 1) { ss.deleteSheet(fromTab); console.log("'" + pair[0] + "' 탭 지움"); }
+    const toTab = ss.getSheetByName(pair[1]);
+    if (toTab) { ss.setActiveSheet(toTab); ss.moveActiveSheet(1); }
+  });
+}
+
+function mergeLmuCar_(fromName, toName) {
+  const sh = targetSheet_('LMU');
+  const L = layout_(sh);
+  const cC = L.col('서킷'), cK = L.col('클래스'), cV = L.col('차량'), cL = L.col('베스트랩');
+  const nf = norm_(fromName), nt = norm_(toName);
+  let renamed = 0, kept = 0, replaced = 0;
+  // 아래 줄부터 처리해야 줄을 지워도 위쪽 줄 번호가 그대로임
+  const rows = readRows_(sh, L);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (norm_(r.car) !== nf) continue;
+    const t = rows.filter(function (x) { return norm_(x.car) === nt && norm_(x.circuit) === norm_(r.circuit); })[0];
+    if (!t) {
+      sh.getRange(r.row, cV + 1).setValue(toName);
+      renamed++;
+      continue;
+    }
+    const a = lapOf_(r, cL), b = lapOf_(t, cL);
+    if (a && (!b || a < b)) {
+      // 합칠 차 줄에 더 빠른 기록과 세팅을 복사 (서킷, 클래스, 차량 칸은 그대로)
+      let c = 0;
+      while (c < L.lastCol) {
+        if (c === cC || c === cK || c === cV) { c++; continue; }
+        let e = c;
+        while (e + 1 < L.lastCol && e + 1 !== cC && e + 1 !== cK && e + 1 !== cV) e++;
+        sh.getRange(r.row, c + 1, 1, e - c + 1).copyTo(sh.getRange(t.row, c + 1, 1, e - c + 1));
+        c = e + 1;
+      }
+      replaced++;
+    } else {
+      kept++;
+    }
+    deleteRowKeepGroups_(sh, rows, i, [cC, cK].filter(function (x) { return x >= 0; }));
+  }
+  console.log(fromName + ' → ' + toName + ': 이름만 바꾼 줄 ' + renamed + ', 더 빨라서 옮긴 줄 ' + replaced + ', 기존 기록이 더 빨라 지운 줄 ' + kept);
+  addAlias_('LMU', '차량', fromName, toName);
+}
+
+/** 줄을 지우되, 그 줄에 적힌(또는 합쳐진) 서킷/클래스 이름이 같은 묶음의 다음 줄로 이어지게 함 */
+function deleteRowKeepGroups_(sh, rows, i, groupCols) {
+  const r = rows[i], next = rows[i + 1];
+  const fixes = [];
+  groupCols.forEach(function (c) {
+    const cell = sh.getRange(r.row, c + 1);
+    if (cell.isPartOfMerge()) {
+      const m = cell.getMergedRanges()[0];
+      const top = m.getRow(), n = m.getNumRows();
+      const v = m.getCell(1, 1).getValue();
+      m.breakApart();
+      if (n > 1) fixes.push({ c: c, top: top, n: n - 1, v: v });
+    } else if (cell.getDisplayValue() && next && next.row === r.row + 1 && !String(next.disp[c]).trim() && next.car) {
+      fixes.push({ c: c, top: r.row, n: 1, v: cell.getValue() });
+    }
+  });
+  sh.deleteRow(r.row);
+  fixes.forEach(function (f) {
+    const rg = sh.getRange(f.top, f.c + 1, f.n, 1);
+    rg.getCell(1, 1).setValue(f.v);
+    if (f.n > 1) rg.merge();
+  });
+}
+
+/** '이름 바꾸기' 탭에 연결 줄 추가 (같은 게임 속 이름이 있으면 오른쪽 칸만 채움) */
+function addAlias_(game, kind, name, target) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(ALIAS_SHEET);
+  if (!sh) return;
+  const n = sh.getLastRow();
+  const rows = n >= 2 ? sh.getRange(2, 1, n - 1, 4).getDisplayValues() : [];
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i][0] === game && rows[i][1] === kind && norm_(rows[i][2]) === norm_(name)) {
+      if (rows[i][3] !== target) sh.getRange(i + 2, 4).setValue(target);
+      return;
+    }
+  }
+  sh.appendRow([game, kind, name, target]);
+}
+
 /** 편집기에서 한 번 실행: 외부 주소 읽기 권한 허용 + 기준 시트를 잘 읽는지 확인 */
 function testRefSheet() {
   CacheService.getScriptCache().remove('refTable');
