@@ -1,4 +1,4 @@
-"""Google Sheets (Apps Script web app) client with an offline queue."""
+"""Google Sheets (Apps Script web app) client with an offline queue. Excel files go through here too."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .config import Config, pending_path, write_json
+from .config import FILE, Config, pending_path, write_json
 
 log = logging.getLogger(__name__)
 
@@ -30,7 +30,13 @@ WRONG_SECRET = "비밀번호가 맞지 않습니다"  # same text as server/Code
 
 def call(url: str, secret: str, payload: dict, timeout: float = 30.0) -> dict:
     if not url:
-        raise SheetError("구글시트 연결 주소가 없습니다")
+        raise SheetError("기록을 저장할 곳이 없습니다")
+    if url.startswith(FILE):
+        from . import filestore
+
+        return filestore.handle(url[len(FILE):], payload)
+    if "docs.google.com/spreadsheets" in url:
+        raise SheetError("시트 주소가 아니라 Apps Script에서 배포한 '웹 앱 URL'을 넣어 주세요")
     if not url.startswith("https://"):
         raise SheetError("구글시트 웹 앱 주소는 https:// 로 시작해야 합니다")
     body = dict(payload)
@@ -80,7 +86,7 @@ def is_held(res: dict) -> bool:
 class Uploader:
     """Sends records; keeps unsent ones on disk and retries.
 
-    Each queued entry is {"target": web app address, "secret": its password, "held": bool, "record": payload}.
+    Each queued entry is {"target": web app address or "file:" + path, "secret": its password, "held": bool, "record": payload}.
     A record only ever goes to its own target. Target "" means no sheet was set up when the lap was driven.
     """
 
@@ -116,7 +122,7 @@ class Uploader:
         old = not isinstance(x.get("record"), dict)
         target = "" if old else str(x.get("target") or "")
         if not target:
-            return {"target": self.config.url, "secret": self.config.secret, "held": False, "record": x if old else x["record"]}
+            return {"target": self.config.target, "secret": self.config.secret, "held": False, "record": x if old else x["record"]}
         return {"target": target, "secret": str(x.get("secret") or ""), "held": bool(x.get("held")), "record": x["record"]}
 
     def _save(self):
@@ -172,7 +178,7 @@ class Uploader:
         self.wake.set()
 
     def _secret(self, entry: dict) -> str:
-        return self.config.secret if entry["target"] == self.config.url else entry["secret"]
+        return self.config.secret if entry["target"] == self.config.target else entry["secret"]
 
     def _send_round(self) -> bool:
         """Try every queued record once. False if something is still waiting.
@@ -224,7 +230,7 @@ class Uploader:
         failed = 0
         while not self.stop:
             self.wake.clear()
-            if not self.pending() or not self.config.url:
+            if not self.pending() or not self.config.target:
                 self.wake.wait()
                 failed = 0
                 continue

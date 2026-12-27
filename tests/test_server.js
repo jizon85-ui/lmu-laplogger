@@ -48,7 +48,7 @@ function server({ lmu, ams2, alias, secret = '__SECRET__', props = { SECRET: 'pw
       .map(([t, l]) => [t + 'LMGT3', t, '1.4+', '', l]));
   const ctx = {
     console: { log() {}, warn() {} },
-    SpreadsheetApp: { getActiveSpreadsheet: () => file(tabs), openById: () => file(other), flush() {} },
+    SpreadsheetApp: { getActiveSpreadsheet: () => file(tabs), openById: () => file(other), flush() {}, BorderStyle: { SOLID_MEDIUM: 1 } },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null, setProperty: (k, v) => { props[k] = v; } }) },
     LockService: { getScriptLock: () => ({ tryLock: () => { stats.locks++; return true; }, releaseLock() {} }) },
     CacheService: { getScriptCache: () => ({ get: (k) => cache[k] ?? null, put: (k, v) => { cache[k] = v; }, remove: (k) => { delete cache[k]; } }) },
@@ -142,6 +142,63 @@ check(r.ok && r.ref === null && s.stats.fetches === 1, 'reference sheet down: st
 const T = { '1:38.500': 98.5, '1:38,5': 98.5, '1.38.500': 98.5, "1'38\"500": 98.5, "1'38.500": 98.5, '98.5': 98.5, '0:52.75': 52.75, '-': null, '': null };
 Object.keys(T).forEach((k) => check(G.ctx.toSec_(k) === T[k], `lap text ${JSON.stringify(k)}`));
 check(G.ctx.lapOf_({ values: [vm.runInContext('new Date(1899, 11, 30, 0, 9, 9)', G.ctx)], disp: ['1:38.500'] }, 0) === 98.5, 'time cells use what is shown');
+
+// --- circuits of the track list
+s = server();
+s.tabs['트랙 목록'] = new Sheet([['a', 'b'], ['Fuji (chicane)', 'Fuji(wec)'], ['Fuji (classic)', 'Fuji(classic)'], ['Monza', 'Monza'], ['Spa', 'Spa'], ['Bahrain (wec)', 'Bahrain']]);
+const listed = (c) => s.post({ action: 'best', game: 'LMU', circuit: c, car: 'x', cls: 'GT3' }).circuit;
+check(listed('Fuji Speedway') === 'Fuji(wec)' && listed('Fuji Speedway Classic') === 'Fuji(classic)' && listed('Bahrain International Circuit') === 'Bahrain', 'a new circuit gets its name from the track list');
+check(listed('Monza Curva Grande Circuit') === 'Monza Curva Grande Circuit' && listed('Moon Base') === 'Moon Base', 'a layout or circuit that is not listed keeps its own name');
+
+// --- the code given to other people, in an empty sheet of their own
+{
+  const code = fs.readFileSync(path.join(__dirname, '..', 'assets', 'sheet', 'sheet_code.gs'), 'utf8');
+  check(!/1IQQx|1kg8|McLaren|개인용|mergeLmuCars|finishAms2Move/.test(code), 'nothing personal in the code for other people');
+  const calls = () => new Proxy(function () {}, { get: (t, k, me) => (k === Symbol.toPrimitive ? () => '' : () => me) });
+  class Tab extends Sheet {
+    constructor(name) { super([[]]); this.name = name; this.cols = 26; }
+    getName() { return this.name; }
+    getLastColumn() { return Math.max(0, ...this.g.map((x) => x.length)); }
+    getMaxColumns() { return this.cols; }
+    insertColumnsAfter(_, n) { this.cols += n; }
+    getRange(r, c, h = 1, w = 1) {
+      if (c + w - 1 > this.cols) throw new Error('outside the columns');
+      const base = super.getRange(r, c, h, w);
+      return new Proxy(base, { get: (t, k, me) => (k in t ? (/^get/.test(k) ? t[k] : (...a) => { t[k](...a); return me; }) : k === 'then' ? undefined : (...a) => {
+        if (k === 'setFormula') base.setValue(a[0]);
+        return me;
+      }) });
+    }
+  }
+  ['setColumnWidth', 'setColumnWidths', 'setFrozenRows', 'setFrozenColumns', 'setRowHeight', 'setRowHeightsForced', 'setConditionalFormatRules', 'setTabColor']
+    .forEach((k) => { Tab.prototype[k] = function () {}; });
+  const book = [new Tab('시트1')], props = {};
+  const ss = {
+    getSheets: () => book.slice(), getSheetByName: (n) => book.find((t) => t.name === n) || null, getName: () => 'mine', getUrl: () => 'https://mine',
+    insertSheet: (n, at) => { const t = new Tab(n); book.splice(at, 0, t); return t; }, deleteSheet: (t) => book.splice(book.indexOf(t), 1), setActiveSheet() {},
+  };
+  const base = server().ctx;
+  const ctx = Object.assign({}, { console: base.console, LockService: base.LockService, CacheService: base.CacheService, UrlFetchApp: base.UrlFetchApp,
+    Utilities: base.Utilities, Session: base.Session, ContentService: base.ContentService, Logger: { log() {} },
+    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null, setProperty: (k, v) => { props[k] = v; } }) },
+    SpreadsheetApp: { getActiveSpreadsheet: () => ss, getActive: () => ss, openById: () => { throw new Error('opened another file'); }, flush() {},
+      BorderStyle: {}, newConditionalFormatRule: calls() } });
+  vm.createContext(ctx);
+  vm.runInContext(code.replace("SECRET = '__SECRET__'", 'SECRET = "mine"'), ctx);
+  const post = (p) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(Object.assign({ secret: 'mine' }, p)) } }));
+  check(!post({ action: 'ping', secret: 'no' }).ok && book.length === 1, 'a stranger cannot start it');
+  let a = post({ action: 'ping' });
+  check(a.ok && a.ams2 === 'mine' && book.map((t) => t.name).join() === '이름 바꾸기,트랙 목록,LMU,오모빌2', 'the first connection makes the tabs' + (a.ok ? '' : ': ' + a.error));
+  a = post(rec({ fields: { '전자장비(차고)|TC': '5', '주행 중(휠 조작)|TC': '4' } }));
+  const lmu = ss.getSheetByName('LMU').g;
+  check(a.updated && a.newCar && a.grade === 'D2' && lmu[2][0] === 'Fuji (chicane)' && lmu[2][7] === '4' && lmu[2][29] === '5', 'and laps are saved in them' + (a.ok ? '' : ': ' + a.error));
+  check(book[0].name === 'BMW M4 LMGT3' && /^=IFERROR\(LET/.test(book[0].g[2][0]), 'the car gets its own tab');
+  a = post(rec({ game: 'AMS2', circuit: 'Spa', car: 'Formula Trainer' }));
+  check(a.updated && ss.getSheetByName('오모빌2').g[2][2] === 'Formula Trainer', 'AMS2 laps stay in the same file');
+  book.splice(book.findIndex((t) => t.name === '오모빌2'), 1);
+  post({ action: 'ping' });
+  check(!ss.getSheetByName('오모빌2'), 'tabs are made only once');
+}
 
 if (failed) { console.log(failed + ' failed'); process.exit(1); }
 console.log('all good');
