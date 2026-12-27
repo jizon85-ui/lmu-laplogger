@@ -7,7 +7,7 @@
  * - '이름 바꾸기' 탭: 게임 속 서킷/차량 이름 → 시트 이름 연결
  * - LMU 등급: 공개 'LMU laptimes spreadsheet'(REF_CSV_URL)의 ~100% 랩을 실시간으로 읽어 기준으로 씀 (100% = D1, 101% = D2 …)
  *   서킷 이름이 안 맞으면 '이름 바꾸기' 탭에 종류 '기준 서킷' 줄이 생기니 오른쪽 칸에 기준 시트의 서킷 이름을 적으면 됨
- * - '등급기준' 탭: 서킷 + 클래스별 기준 랩타임. 오모빌2, 그리고 LMU 기준 시트를 못 읽거나 서킷을 못 찾을 때 씀
+ *   기준 시트를 못 읽거나 서킷을 못 찾으면 등급 칸은 빈칸 (자체 기준은 쓰지 않음). 오모빌2 는 등급 없음
  * - 처음 한 번: 편집기에서 testRefSheet 를 실행해 외부 주소 읽기 권한을 허용
  *
  * 비밀번호: SECRET 을 한 번 채워서 배포하면 첫 요청 때 스크립트 속성에 저장됨.
@@ -19,7 +19,6 @@ const SECRET = '__SECRET__';
 const VERSION = 4;  // 앱(config.py 의 SERVER_VERSION)이 옛 코드인지 알아보는 번호
 const AMS2_FILE_ID = '1IQQxOaHezNY6dgQAea2slIuzn-ag1iqn21VS4Sk3Pdg';
 const ALIAS_SHEET = '이름 바꾸기';
-const GRADE_SHEET = '등급기준';
 // LMU 기준 랩 (Ohne Speed 의 LMU laptimes spreadsheet, Laptimes 탭) — 공개 시트라 비밀값 아님
 const REF_CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vTN03UvJDm99byA6vQPZHKOCYVvfxLu1zkJAzdaKyROykzEKY2-Xl1rl1q5znZEf36m88dxMKsY2eaO/pub?gid=1766901750&single=true&output=csv';
 const REF_CACHE_SECONDS = 600;
@@ -206,31 +205,14 @@ function gradeFrom_(sec, ref) {
   return 'D' + Math.max(1, Math.floor((sec / ref - 1) * 100 + 1e-9) + 1);
 }
 
-/** 등급: LMU 는 기준 시트(실시간) 먼저, 없으면 '등급기준' 탭. names = 이 서킷을 부르는 이름들, classes = 클래스 후보 */
+/** 등급: LMU 만 공개 기준 시트(실시간)로 매기고, 기준을 못 찾으면 빈칸. names = 이 서킷을 부르는 이름들, classes = 클래스 후보 */
 function grade_(game, names, classes, sec) {
-  if (game === 'LMU') {
-    try {
-      const ref = liveRef_(names, classes);
-      if (ref) return gradeFrom_(sec, ref);
-    } catch (e) {
-      console.warn('기준 시트 읽기 실패: ' + e);
-    }
-  }
-  return tabGrade_(game, names[names.length - 1], classes[classes.length - 1], sec);
-}
-
-function tabGrade_(game, circuit, cls, sec) {
-  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(GRADE_SHEET);
-  if (!sh || sh.getLastRow() < 2) return '';
-  const rows = sh.getRange(2, 1, sh.getLastRow() - 1, 4).getValues();
-  const nc = norm_(circuit), nk = norm_(cls);
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    if ((r[0] || 'LMU') !== game) continue;
-    if (norm_(r[1]) !== nc || norm_(r[2]) !== nk) continue;
-    const ref = toSec_(r[3]);
-    if (!ref) return '';
-    return gradeFrom_(sec, ref);
+  if (game !== 'LMU') return '';
+  try {
+    const ref = liveRef_(names, classes);
+    if (ref) return gradeFrom_(sec, ref);
+  } catch (e) {
+    console.warn('기준 시트 읽기 실패: ' + e);
   }
   return '';
 }
@@ -685,42 +667,6 @@ function setupHelperTabs() {
       .setFontWeight('bold').setBackground('#1c2b45').setFontColor('#ffffff');
     a.setColumnWidths(1, 2, 130); a.setColumnWidths(3, 2, 300); a.setFrozenRows(1);
   }
-  let g = ss.getSheetByName(GRADE_SHEET);
-  if (!g) {
-    g = ss.insertSheet(GRADE_SHEET);
-    g.getRange(1, 1, 1, 5).setValues([['게임', '서킷', '클래스', '기준 랩 (100% = D1)', '메모']])
-      .setFontWeight('bold').setBackground('#1c2b45').setFontColor('#ffffff');
-    g.setColumnWidth(2, 300); g.setColumnWidths(3, 2, 140); g.setColumnWidth(5, 260); g.setFrozenRows(1);
-    seedGrades_(g);
-  }
-}
-
-/** 지금까지 적힌 등급(D숫자)과 랩타임으로 기준 랩을 거꾸로 추정해 채움 */
-function seedGrades_(g) {
-  const sh = targetSheet_('LMU');
-  const L = layout_(sh);
-  const rows = readRows_(sh, L);
-  const cL = L.col('베스트랩'), cG = L.col('등급');
-  const box = {};
-  rows.forEach(function (r) {
-    const t = lapOf_(r, cL);
-    const m = String(r.disp[cG] || '').match(/^D(\d+)$/);
-    if (!t || !m) return;
-    const k = Number(m[1]);
-    const key = r.circuit + '\u0001' + r.cls;
-    const lo = t / (1 + k / 100), hi = t / (1 + (k - 1) / 100);
-    const b = box[key] || { lo: 0, hi: Infinity, n: 0 };
-    b.lo = Math.max(b.lo, lo); b.hi = Math.min(b.hi, hi); b.n++;
-    box[key] = b;
-  });
-  const out = [];
-  Object.keys(box).sort().forEach(function (key) {
-    const b = box[key];
-    if (!(b.hi > b.lo)) return;
-    const parts = key.split('\u0001');
-    out.push(['LMU', parts[0], parts[1], fmtLap_((b.lo + b.hi) / 2), '추정값 (기록 ' + b.n + '개로 계산) — 정확한 값으로 바꿔도 됨']);
-  });
-  if (out.length) g.getRange(2, 1, out.length, 5).setNumberFormat('@').setValues(out);
 }
 
 /** 오모빌2 새 파일: IMPORTRANGE 를 값으로 바꾸고, 원래 파일의 숨긴 '오모빌2' 탭은 지움 */
