@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import logging.handlers
+import os
 import queue
+import secrets
 import sys
 import threading
 import time
 import tkinter as tk
 import webbrowser
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from . import config as cfg
 from . import sound
 from .build_info import BUILD
 from .games import GameWatcher, fmt_delta, fmt_lap, grade_for, now_text
-from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, card_image, load_fonts, num_family
+from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, asset_dir, card_image, load_fonts, num_family
 from .sheets import SheetError, Uploader, already_saved, call, is_held, same_lap
 
 log = logging.getLogger(__name__)
@@ -170,7 +173,7 @@ class App:
         self._completing: list = []  # [record, sheet address, password] of laps waiting for their garage setup
         self._told: set = set()  # problems with waiting records that are already in the list
         self.sheet_ok = None  # None: checking, True / False: last answer
-        self.sheet_url = ""
+        self.sheet_url = ""  # the sheet's own address, or the Excel file's path
         self._sheet_checked = 0.0
         self._old_server_told = False
         self._last_error = ""
@@ -198,10 +201,10 @@ class App:
         self._start_tray()
         self._check_sheet()
         self.root.after(self.TICK, self._tick)
-        if start_hidden and self.config.url:
+        if start_hidden and self.config.target:
             self.root.withdraw()
-        elif not self.config.url:
-            self.root.after(400, self.open_settings)
+        elif not self.config.target:
+            self.root.after(400, self.open_welcome)
 
     # ------------------------------------------------------------ UI
     def _build(self):
@@ -241,7 +244,7 @@ class App:
         tk.Frame(bottom, bg=LINE, height=1).pack(fill="x")
         btns = tk.Frame(bottom, bg=BG, padx=pad, pady=12)
         btns.pack(fill="x")
-        self._button(btns, "시트 열기", self.open_sheet, primary=True).pack(side="right", padx=(8, 0))
+        self._button(btns, "기록 열기", self.open_sheet, primary=True).pack(side="right", padx=(8, 0))
         self._button(btns, "설정", self.open_settings).pack(side="right")
 
         self.logbox = tk.Text(root, bg=BG, fg=FG, font=(UI, 9), borderwidth=0, highlightthickness=0,
@@ -284,17 +287,20 @@ class App:
         log.info("".join(t for t, _ in segs) + (f"  {right[0]}" if right else ""))
 
     def _refresh_sheet_label(self):
-        if not self.config.url:
-            self.v_sheet.set("구글시트 연결 안 됨 → 설정")
+        if not self.config.target:
+            self.v_sheet.set("저장할 곳을 정하지 않았어요 → 설정")
             self.l_sheet.configure(fg=AMBER)
             return
         n, held = self.uploader.pending(), self.uploader.held()
+        file = self.config.is_file
         if held:
-            txt, color = f"기록 {held}개 보류 중 · 시트 확인 필요", BAD if self.sheet_ok is False else AMBER
-        elif n and n == self.uploader.elsewhere(self.config.url):
-            txt, color = f"이전 시트로 보낼 기록 {n}개 · 자동 재전송", AMBER
+            txt, color = f"기록 {held}개 보류 중 · {'파일' if file else '시트'} 확인 필요", BAD if self.sheet_ok is False else AMBER
+        elif n and n == self.uploader.elsewhere(self.config.target):
+            txt, color = f"이전 저장 위치로 보낼 기록 {n}개 · 자동 재전송", AMBER
         elif n:
-            txt, color = f"보내지 못한 기록 {n}개 · 자동 재전송", BAD if self.sheet_ok is False else AMBER
+            txt, color = f"저장 못 한 기록 {n}개 · 자동 재시도" if file else f"보내지 못한 기록 {n}개 · 자동 재전송", BAD if self.sheet_ok is False else AMBER
+        elif file:
+            txt, color = ("엑셀 파일을 쓰지 못했어요", BAD) if self.sheet_ok is False else ("엑셀 파일에 저장", MUTED)
         elif self.sheet_ok is False:
             txt, color = "구글시트에 연결하지 못했어요", BAD
         else:
@@ -308,9 +314,9 @@ class App:
     def _check_sheet(self):
         """Ask the sheet if it is there, so a wrong address shows up before the first lap."""
         self._sheet_checked = time.monotonic()
-        if not self.config.url:
+        if not self.config.target:
             return
-        url, secret = self.config.url, self.config.secret
+        url, secret = self.config.target, self.config.secret
 
         def work():
             try:
@@ -322,10 +328,15 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _ping_done(self, url, res, err):
-        if url != self.config.url:
+        if url != self.config.target:
             return
+        if res and self.config.is_file and self.uploader.pending():
+            self.sheet_url = str(res.get("url") or "")
+            return  # readable, but the waiting laps still can't be written (open in Excel)
         self._sheet_answer(err)
         if res:
+            if res.get("created"):
+                self.add_log(("새 기록 파일을 만들었어요", "muted"))
             self.sheet_url = str(res.get("url") or "")
             if old_server(res) and not self._old_server_told:
                 self._old_server_told = True
@@ -335,7 +346,7 @@ class App:
         """Remember whether the sheet is reachable; write each new problem in the list once."""
         self.sheet_ok = not err
         if err and err != self._last_error:
-            self.add_log((f"구글시트 연결 문제: {err}", "bad"))
+            self.add_log((f"{'파일 저장' if self.config.is_file else '구글시트 연결'} 문제: {err}", "bad"))
         self._last_error = err or ""
         self._refresh_sheet_label()
 
@@ -401,12 +412,12 @@ class App:
         if key is None:
             self.best = {"state": "idle"}
             return
-        if not self.config.url:
+        if not self.config.target:
             self.best = {"state": "nourl"}
             return
         if not quiet:
             self.best = {"state": "loading"}
-        url, secret, query = self.config.url, self.config.secret, st.best_query()
+        url, secret, query = self.config.target, self.config.secret, st.best_query()
 
         def work():
             try:
@@ -418,7 +429,7 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _best_loaded(self, url, key, res, err):
-        if key != self.best_key or url != self.config.url:  # an answer from the previous sheet is no use
+        if key != self.best_key or url != self.config.target:  # an answer from the previous sheet is no use
             return
         if err:
             log.warning("circuit best lookup failed: %s", err)
@@ -492,10 +503,10 @@ class App:
 
         b = self.best
         notes = {
-            "loading": "시트에서 불러오는 중…",
-            "none": "시트에 아직 기록이 없어요",
-            "nourl": "구글시트를 연결하면 보여요",
-            "error": "시트에서 불러오지 못했어요",
+            "loading": "기록을 불러오는 중…",
+            "none": "아직 저장된 기록이 없어요",
+            "nourl": "저장할 곳을 정하면 보여요",
+            "error": "기록을 불러오지 못했어요",
         }
         if b.get("state") == "ok":
             self.best_card.show(fmt_lap(b["best"]), f"{b['time']} 기록" if b.get("time") else "", self._grade(b["best"], b.get("grade", "")))
@@ -513,7 +524,7 @@ class App:
             else:
                 self.session_card.show(fmt_lap(sb), fmt_delta(gap), "베스트까지", AMBER, g)
         elif sb > 0 and b.get("state") == "none":
-            self.session_card.show(fmt_lap(sb), "첫 기록", "시트에 새로 올라가요", SKY, g)
+            self.session_card.show(fmt_lap(sb), "첫 기록", "새로 저장돼요", SKY, g)
         else:
             self.session_card.show(fmt_lap(sb) if sb > 0 else "-:--.---", "", "", MUTED, g)
 
@@ -541,9 +552,9 @@ class App:
             # sheet record not known yet: ring now, and celebrate later if the sheet says it was one
             self._play(False)
             self._sound_after_upload.add(self._lap_id(rec.payload()))
-        if not self.config.url:
-            self.add_log(("구글시트가 연결되지 않아 기록을 보관만 해요 (설정에서 연결)", "muted"))
-        self._completing.append([rec, self.config.url, self.config.secret])
+        if not self.config.target:
+            self.add_log(("저장할 곳이 없어 기록을 보관만 해요 (설정에서 선택)", "muted"))
+        self._completing.append([rec, self.config.target, self.config.secret])
 
         def work():
             try:
@@ -576,29 +587,29 @@ class App:
         name = f"{res.get('circuit') or item.get('circuit')} / {res.get('car') or item.get('car')}"
         if self._tell_once(  # newest line is on top, so the last one here is read first
             (self._lap_id(item), res.get("note")),
-            (("시트를 고치면 이 랩을 자동으로 다시 보내요 (5분 안)", "muted"),),
-            ((str(res.get("note") or "시트의 기록을 읽을 수 없어요"), "bad"),),
+            (("그 칸을 고치면 이 랩을 자동으로 다시 저장해요 (5분 안)", "muted"),),
+            ((str(res.get("note") or "저장된 기록을 읽을 수 없어요"), "bad"),),
             ("저장 보류 ", (lap, "warn"), (f"  {name}", "muted")),
         ):
-            self.notify("기록 저장 보류", f"{lap}  {name}\n시트의 베스트랩을 읽을 수 없어요. 고치면 자동으로 다시 보내요")
+            self.notify("기록 저장 보류", f"{lap}  {name}\n저장된 베스트랩을 읽을 수 없어요. 고치면 자동으로 다시 저장해요")
 
     def _upload_done_elsewhere(self, item, res, err, target):
         """Answer for a record that was kept for a previous sheet: it says nothing about the sheet in use."""
         lap = (fmt_lap(item.get("lap")), "hl")
         if err:
-            self._tell_once((target, err), ((f"이전 시트로 보내지 못했어요: {err}", "bad"),))
+            self._tell_once((target, err), ((f"이전 저장 위치로 보내지 못했어요: {err}", "bad"),))
         elif is_held(res):
             self._upload_held(item, res)
         else:
             self._sound_after_upload.discard(self._lap_id(item))
             if res.get("updated") or already_saved(item, res):
-                self.add_log("이전 시트에 저장 ", lap)
+                self.add_log("이전 저장 위치에 저장 ", lap)
             else:
-                self.add_log(("이전 시트의 기록이 더 빠르거나 같아서 그대로 둬요 ", "muted"), (fmt_lap(res.get("prev")), "num"))
+                self.add_log(("이전 저장 위치의 기록이 더 빠르거나 같아서 그대로 둬요 ", "muted"), (fmt_lap(res.get("prev")), "num"))
         self._refresh_sheet_label()
 
     def _upload_done(self, item, res, err, target):
-        if target != self.config.url:
+        if target != self.config.target:
             self._upload_done_elsewhere(item, res, err, target)
             return
         if err:
@@ -612,10 +623,10 @@ class App:
         if res.get("updated"):
             prev = res.get("prev")
             if prev:
-                self.add_log("시트 저장 ", (f"{fmt_lap(prev)} → {lap}", "hl"), (f"  {res['grade']}", "muted") if res.get("grade") else "",
+                self.add_log("기록 저장 ", (f"{fmt_lap(prev)} → {lap}", "hl"), (f"  {res['grade']}", "muted") if res.get("grade") else "",
                              right=(fmt_delta(item["lap"] - prev), "good"))
             else:
-                self.add_log("시트 저장 ", (lap, "hl"), " · 첫 기록", (f"  {res['grade']}", "muted") if res.get("grade") else "",
+                self.add_log("기록 저장 ", (lap, "hl"), " · 첫 기록", (f"  {res['grade']}", "muted") if res.get("grade") else "",
                              right=("NEW", "good"))
             if res.get("newCar"):
                 self.add_log((f"새 차량 탭을 만들었어요: {res.get('car')}", "muted"))
@@ -624,12 +635,12 @@ class App:
             self._play_after_upload(item, True)
         elif already_saved(item, res):
             # our own earlier try was saved, only its answer got lost
-            self.add_log("시트 저장 ", (lap, "hl"))
+            self.add_log("기록 저장 ", (lap, "hl"))
             self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
             self._play_after_upload(item, True)
         else:
             self._play_after_upload(item, False)
-            text = "시트 기록과 같은 랩타임이에요 " if same_lap(item, res) else "시트 기록이 더 빨라서 그대로 둬요 "
+            text = "저장된 기록과 같은 랩타임이에요 " if same_lap(item, res) else "저장된 기록이 더 빨라서 그대로 둬요 "
             self.add_log((text, "muted"), (fmt_lap(res.get("prev")), "num"))
             self._set_best_from_sheet(item, res.get("prev"), res.get("grade"), res.get("time"))
         self._render()
@@ -661,14 +672,17 @@ class App:
 
     # ------------------------------------------------------------ actions
     def open_sheet(self):
-        if not self.config.url:
+        if not self.config.target:
             self._show()
-            self.open_settings()
+            self.open_welcome()
+            return
+        if self.config.is_file:
+            open_file(self.config.file_path, self.root)
             return
         if self.sheet_url.startswith("https://"):
             webbrowser.open(self.sheet_url)
             return
-        url, secret = self.config.url, self.config.secret
+        url, secret = self.config.target, self.config.secret
 
         def work():
             try:
@@ -685,6 +699,13 @@ class App:
             self.settings.top.lift()
             return
         self.settings = SettingsDialog(self)
+
+    def open_welcome(self):
+        """First start: ask where the records should go."""
+        if self.settings is not None and self.settings.top.winfo_exists():
+            self.settings.top.lift()
+            return
+        self.settings = WelcomeDialog(self)
 
     def waiting_elsewhere(self, url: str) -> int:
         """Laps not saved yet that belong to a sheet other than this one."""
@@ -749,7 +770,7 @@ class App:
             return
         menu = pystray.Menu(
             pystray.MenuItem("창 열기", lambda: self.later(self._show), default=True),
-            pystray.MenuItem("구글시트 열기", lambda: self.later(self.open_sheet)),
+            pystray.MenuItem("기록 열기", lambda: self.later(self.open_sheet)),
             pystray.MenuItem("종료", lambda: self.later(self.quit)),
         )
         self.tray = pystray.Icon(cfg.APP_NAME, make_icon_image(64), cfg.APP_TITLE, menu)
@@ -769,6 +790,153 @@ def old_server(ping: dict) -> bool:
         return True
 
 
+def open_file(path: str, parent):
+    if not os.path.exists(path):
+        messagebox.showinfo("기록 파일", f"파일이 아직 없어요. 첫 기록을 저장하면 만들어요.\n{path}", parent=parent)
+        return
+    try:
+        os.startfile(path)
+    except (AttributeError, OSError) as e:  # nothing on this PC opens .xlsx
+        messagebox.showwarning("기록 파일", f"파일을 열 프로그램을 찾지 못했어요. 엑셀이나 구글시트에서 열어 주세요.\n{path}\n({e})", parent=parent)
+
+
+def choose_file(parent, current: str = "") -> str:
+    """Where to keep the Excel file: a new name, or a record file made before. "" when cancelled."""
+    folder, name = os.path.split(current) if current else (cfg.documents_dir(), "랩타임 기록.xlsx")
+    path = filedialog.asksaveasfilename(
+        parent=parent, title="기록 파일 정하기 (전에 쓰던 파일을 골라도 돼요)", initialdir=folder, initialfile=name,
+        defaultextension=".xlsx", filetypes=[("엑셀 파일", "*.xlsx")], confirmoverwrite=False)
+    return tidy_path(path) if path else ""
+
+
+def tidy_path(path: str) -> str:
+    path = path.strip().strip('"')
+    if not path:
+        return ""
+    if not path.lower().endswith(".xlsx"):
+        path += ".xlsx"
+    return os.path.normpath(os.path.abspath(path))
+
+
+def file_problem(path: str) -> str:
+    """Try the file once (makes it when it is new). "" when it can be used."""
+    try:
+        call(cfg.FILE + path, "", {"action": "ping"})
+        return ""
+    except SheetError as e:
+        return str(e)
+
+
+def sheet_code(secret: str) -> str:
+    """The Apps Script to paste into the user's own sheet, with their password filled in."""
+    with open(os.path.join(asset_dir("sheet"), "sheet_code.gs"), encoding="utf-8") as f:
+        return f.read().replace("const SECRET = '__SECRET__';", f"const SECRET = {json.dumps(secret, ensure_ascii=False)};", 1)
+
+
+def big_button(parent, text, note, cmd):
+    tk.Button(parent, text=text, command=cmd, bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG,
+              relief="flat", borderwidth=0, cursor="hand2", pady=9, font=(UI, 11, "bold")).pack(fill="x", pady=(8, 0))
+    tk.Label(parent, text=note, bg=BG, fg=MUTED, font=(UI, 9), justify="left", anchor="w", wraplength=400).pack(fill="x", pady=(4, 6))
+
+
+class WelcomeDialog:
+    def __init__(self, app: App):
+        self.app = app
+        top = self.top = tk.Toplevel(app.root)
+        top.title("처음 설정")
+        top.configure(bg=BG, padx=22, pady=18)
+        top.resizable(False, False)
+        top.transient(app.root)
+        tk.Label(top, text="기록을 어디에 저장할까요?", bg=BG, fg=FG, font=(UI, 13, "bold"), anchor="w").pack(fill="x")
+        tk.Label(top, text="나중에 설정에서 바꿀 수 있어요. 표 양식은 둘 다 같아요.", bg=BG, fg=MUTED, font=(UI, 9), anchor="w").pack(fill="x", pady=(2, 6))
+        big_button(top, "내 PC에 엑셀 파일로 저장", "구글 계정 없이 바로 시작해요. 파일을 둘 위치만 정하면 돼요.", self.use_file)
+        big_button(top, "내 구글시트에 연결", "내 계정의 새 시트에 저장해요. 처음 한 번 5분 정도 설정이 필요하고, 폰에서도 볼 수 있어요.", self.use_sheet)
+        top.grab_set()
+
+    def use_file(self):
+        path = choose_file(self.top)
+        if not path:
+            return
+        problem = file_problem(path)
+        if problem:
+            messagebox.showwarning("기록 파일", problem, parent=self.top)
+            return
+        c = self.app.config
+        before = (c.target, c.secret)
+        c.mode, c.file_path = "file", path
+        try:
+            c.save()
+        except OSError as e:
+            c.mode, c.file_path = "sheet", ""
+            messagebox.showwarning("설정", f"설정을 저장하지 못했어요: {e}", parent=self.top)
+            return
+        self.top.destroy()
+        self.app.switch_sheet(before, (c.target, c.secret), False)
+        self.app.settings_changed()
+        self.app.add_log(("기록 파일: " + path, "muted"))
+
+    def use_sheet(self):
+        self.top.destroy()
+        self.app.settings = SettingsDialog(self.app)
+        self.app.settings.guide()
+
+
+class SheetGuide:
+    """Steps for connecting the user's own Google sheet."""
+
+    STEPS = (
+        "1. 아래 [새 구글시트 만들기]를 누르고, 열린 시트에 이름을 붙이세요.",
+        "2. 그 시트의 위쪽 메뉴에서 [확장 프로그램] → [Apps Script]를 누르세요.",
+        "3. 아래 [코드 복사]를 누르고, Apps Script에 원래 있던 글을 모두 지운 뒤 붙여 넣으세요 (Ctrl+A, Ctrl+V). Ctrl+S로 저장하세요.",
+        "4. 오른쪽 위 [배포] → [새 배포] → 톱니바퀴 → [웹 앱]을 고르세요. '다음 사용자 인증 정보로 실행'은 [나], "
+        "'액세스 권한이 있는 사용자'는 [모든 사용자]로 두고 [배포]를 누르세요.",
+        "5. [액세스 승인]을 누르고 내 계정을 고르세요. '확인되지 않은 앱' 화면이 나오면 [고급] → [(으)로 이동]을 누르고 허용하세요. "
+        "내가 방금 붙여 넣은 코드라서 나오는 화면이에요.",
+        "6. 마지막에 나오는 '웹 앱 URL'을 복사해서 설정 창에 붙여 넣고 [연결 테스트] → [저장]을 누르세요. 표는 자동으로 만들어져요.",
+    )
+
+    def __init__(self, dialog: SettingsDialog):
+        self.dialog = dialog
+        top = self.top = tk.Toplevel(dialog.top)
+        top.title("내 구글시트 연결하는 방법")
+        top.configure(bg=BG, padx=20, pady=16)
+        top.resizable(False, False)
+        for step in self.STEPS:
+            tk.Label(top, text=step, bg=BG, fg=FG, font=(UI, 10), justify="left", anchor="w", wraplength=520).pack(fill="x", pady=4)
+        note = "비밀번호는 코드에 자동으로 들어가요. '모든 사용자'로 배포해도 비밀번호를 모르면 기록을 보거나 바꿀 수 없어요."
+        if dialog.app.config.url:
+            note += "\n이미 연결된 시트가 있어요. 새 시트를 만들 때만 이 코드를 쓰세요."
+        tk.Label(top, text=note, bg=BG, fg=MUTED, font=(UI, 9), justify="left", anchor="w", wraplength=520).pack(fill="x", pady=(8, 4))
+        self.v_msg = tk.StringVar(value="")
+        tk.Label(top, textvariable=self.v_msg, bg=BG, fg=SKY, font=(UI, 9), anchor="w").pack(fill="x")
+        btns = tk.Frame(top, bg=BG)
+        btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="새 구글시트 만들기", command=lambda: webbrowser.open("https://sheets.new")).pack(side="left")
+        ttk.Button(btns, text="코드 복사", command=self.copy).pack(side="left", padx=8)
+        ttk.Button(btns, text="닫기", command=top.destroy).pack(side="right")
+
+    def copy(self):
+        d = self.dialog
+        if not d.secret.get().strip():
+            made = secrets.token_urlsafe(12)
+            d.secret.insert(0, made)
+            c = d.app.config
+            if not c.url:  # remember it even if the app is closed before the address is pasted
+                c.secret = made
+                try:
+                    c.save()
+                except OSError:
+                    log.exception("password not saved")
+        try:
+            code = sheet_code(d.secret.get().strip())
+        except OSError as e:
+            self.v_msg.set(f"코드를 읽지 못했어요: {e}")
+            return
+        self.top.clipboard_clear()
+        self.top.clipboard_append(code)
+        self.v_msg.set("코드를 복사했어요. Apps Script에 붙여 넣으세요.")
+
+
 def ask_waiting_laps(parent, count: int):
     """What to do with laps of the previous sheet: "keep", "move", or None (cancelled)."""
     top = tk.Toplevel(parent)
@@ -783,11 +951,11 @@ def ask_waiting_laps(parent, count: int):
         answer.append(value)
         top.destroy()
 
-    tk.Label(top, text=f"이전 시트로 보낼 기록이 {count}개 남아 있어요.\n어떻게 할까요?", bg=BG, fg=FG,
+    tk.Label(top, text=f"이전 저장 위치로 보낼 기록이 {count}개 남아 있어요.\n어떻게 할까요?", bg=BG, fg=FG,
              font=(UI, 11, "bold"), justify="left", anchor="w").pack(fill="x", pady=(0, 10))
     for text, note, value in (
-        ("이전 시트에 남기기", "새 시트에는 넣지 않고, 이전 시트로 계속 보내요.", "keep"),
-        ("새 시트로 옮기기", "이 기록을 새 시트에 저장해요. 같은 시트인데 주소만 바뀌었으면 이걸 고르세요.", "move"),
+        ("이전 저장 위치에 남기기", "새 저장 위치에는 넣지 않고, 이전 저장 위치로 계속 보내요.", "keep"),
+        ("새 저장 위치로 옮기기", "이 기록을 새 저장 위치에 저장해요. 같은 곳인데 주소만 바뀌었으면 이걸 고르세요.", "move"),
     ):
         tk.Button(top, text=text, command=lambda v=value: choose(v), bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG,
                   relief="flat", borderwidth=0, cursor="hand2", pady=7, font=(UI, 10, "bold")).pack(fill="x", pady=(6, 0))
@@ -809,17 +977,40 @@ class SettingsDialog:
         top.transient(app.root)
         font = ("Malgun Gothic", 10)
 
-        def label(t, r):
-            tk.Label(top, text=t, bg=BG, fg=FG, font=font, anchor="w").grid(row=r, column=0, sticky="w", pady=4)
+        self.v_mode = tk.StringVar(value=app.config.mode if app.config.mode == "file" else "sheet")
+        modes = tk.Frame(top, bg=BG)
+        modes.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        for text, value in (("내 구글시트에 저장", "sheet"), ("내 PC에 엑셀 파일로 저장", "file")):
+            tk.Radiobutton(modes, text=text, value=value, variable=self.v_mode, command=self._show_mode, bg=BG, fg=FG,
+                           selectcolor=CARD, activebackground=BG, activeforeground=FG, font=font).pack(side="left", padx=(0, 16))
 
-        label("구글시트 웹 앱 주소", 0)
-        self.url = ttk.Entry(top, width=58)
+        def label(box, t):
+            tk.Label(box, text=t, bg=BG, fg=FG, font=font, anchor="w").pack(fill="x", pady=4)
+
+        box = self.sheet_box = tk.Frame(top, bg=BG)
+        label(box, "구글시트 웹 앱 주소")
+        self.url = ttk.Entry(box, width=62)
         self.url.insert(0, app.config.url)
-        self.url.grid(row=1, column=0, columnspan=2, sticky="we")
-        label("비밀번호 (Apps Script 의 SECRET)", 2)
-        self.secret = ttk.Entry(top, width=30, show="•")
+        self.url.pack(fill="x")
+        label(box, "비밀번호 (Apps Script 의 SECRET)")
+        row = tk.Frame(box, bg=BG)
+        row.pack(fill="x")
+        self.secret = ttk.Entry(row, width=30, show="•")
         self.secret.insert(0, app.config.secret)
-        self.secret.grid(row=3, column=0, sticky="w")
+        self.secret.pack(side="left")
+        ttk.Button(row, text="내 시트 연결하는 방법", command=self.guide).pack(side="right")
+
+        box = self.file_box = tk.Frame(top, bg=BG)
+        label(box, "엑셀 파일 위치")
+        row = tk.Frame(box, bg=BG)
+        row.pack(fill="x")
+        self.file = ttk.Entry(row, width=50)
+        self.file.insert(0, app.config.file_path or os.path.join(cfg.documents_dir(), "랩타임 기록.xlsx"))
+        self.file.pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="찾아보기", command=self.browse).pack(side="left", padx=(8, 0))
+        tk.Label(box, text="구글시트와 같은 양식이에요. 저장할 때 파일이 엑셀에서 열려 있으면 닫은 뒤에 저장돼요.", bg=BG, fg=MUTED,
+                 font=(UI, 9), anchor="w").pack(fill="x", pady=(6, 0))
+        self._show_mode()
 
         self.v_auto = tk.BooleanVar(value=cfg.autostart_enabled())
         self.v_hidden = tk.BooleanVar(value=app.config.start_hidden)
@@ -830,7 +1021,7 @@ class SettingsDialog:
         tk.Checkbutton(top, text="실행할 때 창 없이 트레이로 시작", variable=self.v_hidden, bg=BG, fg=FG,
                        selectcolor=CARD, activebackground=BG, activeforeground=FG, font=font).grid(row=5, column=0, columnspan=2, sticky="w")
         self.cb_sound = self._sound_row(6, "이번 세션 베스트 갱신 소리", self.v_sound, sound.NAMES, app.config.sound_index, False)
-        self.cb_pb_sound = self._sound_row(7, "개인 신기록 (시트 기록 갱신) 소리", self.v_pb_sound, sound.PB_NAMES,
+        self.cb_pb_sound = self._sound_row(7, "개인 신기록 (저장된 기록 갱신) 소리", self.v_pb_sound, sound.PB_NAMES,
                                            app.config.pb_sound_index, True)
 
         self.v_msg = tk.StringVar(value="")
@@ -838,12 +1029,12 @@ class SettingsDialog:
         self.msg.grid(row=8, column=0, columnspan=2, sticky="we", pady=(10, 4))
 
         self.old_laps = None
-        n = app.waiting_elsewhere(app.config.url)
-        if n and app.config.url:
+        n = app.waiting_elsewhere(app.config.target)
+        if n and app.config.target:
             box = self.old_laps = tk.Frame(top, bg=BG)
             box.grid(row=9, column=0, columnspan=2, sticky="w", pady=(4, 0))
-            tk.Label(box, text=f"이전 시트로 보낼 기록 {n}개가 남아 있어요", bg=BG, fg=AMBER, font=font).pack(side="left")
-            ttk.Button(box, text="지금 시트로 옮기기", command=self.move_old_laps).pack(side="left", padx=8)
+            tk.Label(box, text=f"이전 저장 위치로 보낼 기록 {n}개가 남아 있어요", bg=BG, fg=AMBER, font=font).pack(side="left")
+            ttk.Button(box, text="지금 저장 위치로 옮기기", command=self.move_old_laps).pack(side="left", padx=8)
 
         btns = tk.Frame(top, bg=BG)
         btns.grid(row=10, column=0, columnspan=2, sticky="e", pady=(6, 0))
@@ -851,6 +1042,20 @@ class SettingsDialog:
         ttk.Button(btns, text="저장", command=self.save).pack(side="left", padx=4)
         ttk.Button(btns, text="닫기", command=top.destroy).pack(side="left", padx=4)
         top.grab_set()
+
+    def _show_mode(self):
+        file = self.v_mode.get() == "file"
+        (self.sheet_box if file else self.file_box).grid_remove()
+        (self.file_box if file else self.sheet_box).grid(row=1, column=0, columnspan=2, sticky="we")
+
+    def guide(self):
+        SheetGuide(self)
+
+    def browse(self):
+        path = choose_file(self.top, tidy_path(self.file.get()))
+        if path:
+            self.file.delete(0, "end")
+            self.file.insert(0, path)
 
     def _sound_row(self, row, text, var, names, index, pb):
         font = ("Malgun Gothic", 10)
@@ -865,13 +1070,18 @@ class SettingsDialog:
         return cb
 
     def test(self):
+        if self.v_mode.get() == "file":
+            path = tidy_path(self.file.get())
+            problem = file_problem(path) if path else "파일 위치를 정해 주세요"
+            self._show_result(problem or f"사용할 수 있어요: {path}", BAD if problem else SKY)
+            return
         url, secret = self.url.get().strip(), self.secret.get().strip()
         self.v_msg.set("연결하는 중…")
         self.msg.configure(fg=MUTED)
 
         def work():
             try:
-                res = call(url, secret, {"action": "ping"}, timeout=20)
+                res = call(url, secret, {"action": "ping"}, timeout=90)  # the first one makes the tabs
                 ams2 = res.get("ams2")
                 text = f"연결 성공: {res.get('name')}" + (f"\n오모빌2 파일: {ams2}" if ams2 else "\n오모빌2 파일을 찾지 못했어요")
                 color = SKY
@@ -890,14 +1100,21 @@ class SettingsDialog:
 
     def move_old_laps(self):
         """Second thoughts about laps that were kept for a previous sheet."""
-        now = (self.app.config.url, self.app.config.secret)
+        now = (self.app.config.target, self.app.config.secret)
         self.app.switch_sheet(now, now, move=True)
         self.old_laps.destroy()
 
     def save(self):
         c = self.app.config
-        before = (c.url, c.secret)
-        after = (self.url.get().strip(), self.secret.get().strip())
+        old = (c.mode, c.url, c.secret, c.file_path)
+        before = (c.target, c.secret)
+        mode, path = self.v_mode.get(), tidy_path(self.file.get())
+        if mode == "file" and cfg.FILE + path != before[0]:
+            problem = file_problem(path) if path else "파일 위치를 정해 주세요"
+            if problem:
+                self._show_result(problem, BAD)
+                return
+        after = (cfg.FILE + path if mode == "file" else self.url.get().strip(), self.secret.get().strip())
         move = False
         waiting = self.app.waiting_elsewhere(after[0])
         if after[0] and after[0] != before[0] and waiting:
@@ -907,7 +1124,9 @@ class SettingsDialog:
                     self.top.grab_set()
                 return
             move = choice == "move"
-        c.url, c.secret = after
+        c.mode, c.url, c.secret = mode, self.url.get().strip(), after[1]
+        if mode == "file":
+            c.file_path = path
         c.start_hidden = bool(self.v_hidden.get())
         c.sound = bool(self.v_sound.get())
         c.sound_index = max(self.cb_sound.current(), 0)
@@ -916,7 +1135,7 @@ class SettingsDialog:
         try:
             c.save()
         except OSError as e:
-            c.url, c.secret = before  # waiting laps are still bound to the old sheet
+            c.mode, c.url, c.secret, c.file_path = old  # waiting laps are still bound to the old sheet
             messagebox.showwarning("설정", f"설정을 저장하지 못했어요: {e}", parent=self.top)
             return
         try:
@@ -941,7 +1160,7 @@ def single_instance() -> bool:
 
 def selftest() -> int:
     """Build the whole window once and leave (run by the release workflow on the finished exe)."""
-    import os
+    import tempfile
 
     from .theme import NUM_FAMILY
 
@@ -955,6 +1174,19 @@ def selftest() -> int:
             problems.append("sounds missing")
         if app.tray is None:
             problems.append("no tray icon")
+        try:  # what a new user needs: the code for their sheet, and the Excel file
+            if "const SECRET = \"x\";" not in sheet_code("x"):
+                problems.append("sheet code broken")
+            path = cfg.FILE + os.path.join(tempfile.mkdtemp(), "기록.xlsx")
+            lap = {"action": "record", "game": "AMS2", "circuit": "Spa", "car": "M4", "lap": 100.5}
+            if not (call(path, "", lap)["updated"] and call(path, "", dict(lap, action="best"))["best"] == 100.5):
+                problems.append("excel file broken")
+            from . import filestore
+
+            log.info("reference laps: %s", len(filestore.reference()))  # needs the internet, so not a failure
+        except Exception as e:  # noqa: BLE001
+            log.exception("selftest")
+            problems.append(str(e))
         app.root.after(500, app.quit)
 
     app.root.after(1500, check)

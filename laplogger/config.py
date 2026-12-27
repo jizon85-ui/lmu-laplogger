@@ -9,7 +9,8 @@ from dataclasses import asdict, dataclass
 
 APP_NAME = "LMU_LapLogger"
 APP_TITLE = "랩타임 자동 기록기"
-VERSION = "3.1.0"
+VERSION = "3.2.0"
+FILE = "file:"  # start of a target that is an Excel file
 SERVER_VERSION = 4  # server/Code.gs ping version this app expects
 
 
@@ -38,6 +39,23 @@ def pending_path() -> str:
     return os.path.join(data_dir(), "pending.json")
 
 
+def ref_path() -> str:
+    """Last good copy of the public reference laps (file mode only)."""
+    return os.path.join(data_dir(), "reference.json")
+
+
+def documents_dir() -> str:
+    """The user's Documents folder, also when OneDrive has moved it."""
+    if sys.platform == "win32":
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and os.path.isdir(buf.value):  # CSIDL_PERSONAL
+            return buf.value
+    path = os.path.join(os.path.expanduser("~"), "Documents")
+    return path if os.path.isdir(path) else os.path.expanduser("~")
+
+
 def log_path() -> str:
     return os.path.join(data_dir(), "laplogger.log")
 
@@ -51,6 +69,19 @@ class Config:
     sound_index: int = 0
     pb_sound: bool = True  # personal best (beats the sheet record)
     pb_sound_index: int = 0
+    mode: str = "sheet"  # "sheet": Google sheet at url, "file": Excel file at file_path
+    file_path: str = ""
+
+    @property
+    def is_file(self) -> bool:
+        return self.mode == "file"
+
+    @property
+    def target(self) -> str:
+        """Where the records go: a web app address, "file:" + path, or "" when nothing is set up yet."""
+        if self.is_file:
+            return FILE + self.file_path if self.file_path else ""
+        return self.url
 
     @classmethod
     def load(cls) -> "Config":

@@ -1,6 +1,7 @@
 """Logic checks that run without the games (CI + local)."""
 
 import ctypes
+import datetime
 import faulthandler
 import io
 import json
@@ -369,6 +370,141 @@ check(up.queue == [{"target": A, "secret": "a", "held": False, "record": {"actio
 up.close()
 clear_queue()
 
+# --- the code for other people's sheets
+import re  # noqa: E402
+import runpy  # noqa: E402
+
+from laplogger import filestore, sheet_format  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+with open(os.path.join(ROOT, "assets", "sheet", "sheet_code.gs"), encoding="utf-8") as fh:
+    code = fh.read()
+check(code == runpy.run_path(os.path.join(ROOT, "tools", "make_sheet_code.py"))["build"](), "sheet_code.gs is up to date (python tools/make_sheet_code.py)")
+
+
+def js_const(name):
+    return json.loads(re.search(rf"^const {name} = (.*?);$", code, re.S | re.M).group(1))
+
+
+check([tuple(x) for x in js_const("NEW_LMU_GROUPS")] == sheet_format.LMU_GROUPS
+      and [tuple(x) for x in js_const("NEW_AMS2_GROUPS")] == sheet_format.AMS2_GROUPS
+      and js_const("NEW_TRACKS") == sheet_format.TRACKS, "a new Google sheet and the Excel file have the same layout")
+for game, groups in (("LMU", sheet_format.LMU_GROUPS), ("AMS2", sheet_format.AMS2_GROUPS)):
+    cols = {h for _, _, hs in groups for h in hs} | {f"{g}|{h}" for g, _, hs in groups for h in hs}
+    check(set(games.known_columns(game)) <= cols, f"{game}: every value the app sends has a column")
+
+# --- Excel file
+import openpyxl  # noqa: E402
+
+folder = tempfile.mkdtemp()
+XL = os.path.join(folder, "기록.xlsx")
+REF = [["Fuji (chicane)", "LMGT3", 100.12], ["Fuji (classic)", "LMGT3", 96.21], ["Spa", "LMGT3", 137.65], ["Monza", "LMGT3", 108.81]]
+filestore.reference = lambda: REF
+
+
+def xl(action="record", **kw):
+    p = {"action": action, "game": "LMU", "circuit": "Fuji Speedway", "car": "BMW M4 LMGT3", "cls": "GT3", "lap": 101.5, "time": "t1", "session": "예선1",
+         "fields": {}, "known": games.known_columns(kw.get("game", "LMU"))}
+    return sheets.call(config.FILE + XL, "", {**p, **kw})
+
+
+def grid(tab):
+    return [["" if v is None else v for v in row] for row in openpyxl.load_workbook(XL)[tab].iter_rows(values_only=True)]
+
+
+r = xl("ping")
+check(r["ok"] and r["created"] and openpyxl.load_workbook(XL).sheetnames == ["이름 바꾸기", "트랙 목록", "LMU", "오모빌2"], "the file is made with its tabs")
+r = xl("best")
+check(r["best"] is None and r["ref"] == 100.12 and r["circuit"] == "Fuji (chicane)", "no record yet, but the reference lap is known")
+live = {"주행 중(휠 조작)|TC": "4", "전자장비(차고)|TC": "5", "브레이크 바이어스(앞%)": "49", "공기압 앞": "136 kPa", "마이그레이션": "0.0"}
+r = xl(fields=live)
+check(r["updated"] and r["newCar"] and r["grade"] == "D2" and r["prev"] is None, "first lap saved with its grade")
+g = grid("LMU")
+check(g[2][:8] == ["Fuji (chicane)", "GT3", "BMW M4 LMGT3", "1:41.500", "D2", "t1", "예선1", 4] and g[2][29] == 5, "every value lands in its own column")
+check(not xl(lap=101.6)["updated"] and xl(lap=101.6)["prev"] == 101.5, "slower lap leaves the row")
+r = xl(lap=101.0, time="t2")
+check(r["updated"] and abs(r["prev"] - 101.5) < 1e-9 and grid("LMU")[2][28] == "", "faster lap replaces the row and its old setup")
+xl(circuit="Circuit de Spa-Francorchamps", lap=140.0)
+xl(circuit="Fuji Speedway Classic", lap=97.0)
+r = xl(car="Ferrari 296 LMGT3", lap=102.0)
+g = grid("LMU")
+check([x[0] for x in g[2:]] == ["Fuji (chicane)", "", "Spa", "Fuji (classic)"] and g[3][2] == "Ferrari 296 LMGT3", "new car goes under its circuit, other layouts apart")
+check(xl("best", car="Ferrari 296 LMGT3")["best"] == 102.0 and xl("best", circuit="Circuit de Spa-Francorchamps")["best"] == 140.0, "and each is found again")
+car = grid("BMW M4 LMGT3")
+names = [x[0] for x in car[2:]]
+check(names == sheet_format.TRACKS and car[1][:9] == ["서킷", "베스트랩", "등급", "Bias (앞:뒤)", "TC", "TC Cut", "TC Slip", "ABS", "연료비율"], "a car tab lists every track in order")
+line = car[2 + names.index("Fuji (chicane)")]
+check(abs(filestore.to_sec(line[1]) - 101.0) < 1e-6 and line[2] == "D1", "with the car's laps")
+r = xl(game="AMS2", circuit="Spa", car="Formula Trainer", fields={"브레이크 바이어스(앞%)": "56"})
+check(r["updated"] and r["grade"] == "" and grid("오모빌2")[2][7] == 56, "AMS2 has its own tab")
+check(xl(game="AMS2", circuit="Spa", car="Formula Trainer Advanced", lap=90)["prev"] is None, "AMS2 names with the same start stay apart")
+xl(circuit="Moon Base", lap=50)
+check(["LMU", "기준 서킷", "Moon Base", ""] in grid("이름 바꾸기"), "unknown circuit asks to be linked")
+
+wb = openpyxl.load_workbook(XL)  # what a user may do to the file
+ws = wb["LMU"]
+ws["D3"], ws["D5"] = datetime.time(0, 1, 40, 900000), "약 1분 38"
+ws.merge_cells("A3:A4")
+ws.cell(2, 63).value, ws.cell(3, 63).value = "메모", "내 메모"
+wb["이름 바꾸기"].append(["LMU", "차량", "M4 새 이름", "BMW M4 LMGT3"])
+wb.create_sheet("내 탭")["A1"] = "hi"
+wb.save(XL)
+check(abs(xl("best")["best"] - 100.9) < 1e-6, "a lap typed into Excel is read")
+r = xl(circuit="Circuit de Spa-Francorchamps", lap=130)
+check(sheets.is_held(r) and grid("LMU")[4][3] == "약 1분 38", "an unreadable record is not overwritten")
+r = xl(car="M4 새 이름", lap=100.0)
+check(r["updated"] and r["car"] == "BMW M4 LMGT3" and grid("LMU")[2][62] == "내 메모" and grid("내 탭")[0][0] == "hi", "names are linked; own notes and tabs are kept")
+xl(car="Aston Martin", lap=103.0)
+check([x[2] for x in grid("LMU")[2:5]] == ["BMW M4 LMGT3", "Ferrari 296 LMGT3", "Aston Martin"] and xl("best", car="Aston Martin")["best"] == 103.0, "merged circuit cells are fine")
+check(sum(w.sheet_view.tabSelected for w in openpyxl.load_workbook(XL).worksheets) == 1, "one tab is selected")
+
+before = open(XL, "rb").read()
+real_replace = os.replace
+
+
+def locked(a, b):
+    if b == XL:
+        raise PermissionError("open in Excel")
+    real_replace(a, b)
+
+
+os.replace = locked
+conf = config.Config(mode="file", file_path=XL)
+check(conf.target == config.FILE + XL and config.Config(url=A).target == A and config.Config().target == "", "where records go")
+up = uploader(conf)
+up.add({"action": "record", "game": "LMU", "circuit": "Monza", "car": "BMW M4 LMGT3", "lap": 110.0}, conf.target, "")
+time.sleep(1.5)
+check(up.pending() == 1 and open(XL, "rb").read() == before and os.listdir(folder) == ["기록.xlsx"], "file open in Excel: the lap waits")
+os.replace = real_replace
+up.retry_now()
+check(wait(lambda: up.pending() == 0) and xl("best", circuit="Monza")["best"] == 110.0, "and is saved once it is closed")
+up.close()
+clear_queue()
+
+for name, make in (("other.xlsx", lambda p: openpyxl.Workbook().save(p)), ("broken.xlsx", lambda p: open(p, "w").write("x"))):
+    p = os.path.join(folder, name)
+    make(p)
+    was = open(p, "rb").read()
+    try:
+        sheets.call(config.FILE + p, "", {"action": "record", "game": "LMU", "circuit": "a", "car": "b", "lap": 1})
+        check(False, name)
+    except sheets.SheetError:
+        check(open(p, "rb").read() == was, f"{name} is refused and left alone")
+
+same = {"Fuji Speedway": "Fuji (chicane)", "Bahrain International Circuit": "Bahrain (wec)", "Bahrain Outer Circuit": "Bahrain (outer)",
+        "Circuit de la Sarthe Mulsanne": "Circuit de la Sarthe (straight)", "Circuit of the Americas National": "COTA (national)",
+        "Autodromo Nazionale Monza": "Monza", "Monza Curva Grande Circuit": "Monza (curvagrande)", "Autódromo José Carlos Pace": "Interlagos",
+        "Lusail Short Circuit": "Qatar (short)", "Silverstone Circuit": "Silverstone (GP)", "Silverstone International Circuit": "Silverstone (International)",
+        "Paul Ricard 1A V2 Short": "Paul Ricard (1A v2 short)", "Algarve International Circuit": "Portimao", "Sebring International Raceway": "Sebring",
+        "Daytona Oval": None, "Moon Base": None}
+rows = [(x, x) for x in sheet_format.TRACKS]
+for k, want in same.items():
+    check(filestore.listed_track([k], rows) == want, f"track list: {k}")
+laps = {"1:38.500": 98.5, "1:38,5": 98.5, "1.38.500": 98.5, "1'38\"500": 98.5, "98.5": 98.5, "-": None, "": None}
+check(all(filestore.to_sec(k) == want for k, want in laps.items()), "lap text")
+csv_rows = [["", "", "", "", "L M G T 3"], ["", "Track", "Patch", "x", "~100%"], ["SpaLMGT3", "Spa", "1", "", "2:17.65"]]
+check(filestore.parse_reference(csv_rows) == [["Spa", "LMGT3", 137.65]], "reference sheet is read")
+
 # --- the window's side of it (needs Tk and a screen; always there on Windows)
 try:
     import tkinter as tk
@@ -446,12 +582,12 @@ else:
     win._completing.append([driving, A, "a"])
     check(win.waiting_elsewhere(B) == 2, "a lap still reading its setup counts too")
     check(change_to(B, "취소") == (True, True) and conf.url == A and targets() == [A] and not changed, "cancel changes nothing")
-    check(change_to(B, "이전 시트에 남기기") == (True, False) and conf.url == B and changed == [B], "the address is changed after an answer")
+    check(change_to(B, "이전 저장 위치에 남기기") == (True, False) and conf.url == B and changed == [B], "the address is changed after an answer")
     check(targets() == [A] and win._completing == [[driving, A, "a"]], "keep: laps stay with the old sheet")
-    check("이전 시트로 보낼 기록 1개" in win.v_sheet.get(), "the window says laps wait for the old sheet")
-    check(change_to("https://c", "새 시트로 옮기기") == (True, False) and targets() == ["https://c"] and win._completing[0][1] == "https://c", "move: laps go to the new sheet")
+    check("이전 저장 위치로 보낼 기록 1개" in win.v_sheet.get(), "the window says laps wait for the old sheet")
+    check(change_to("https://c", "새 저장 위치로 옮기기") == (True, False) and targets() == ["https://c"] and win._completing[0][1] == "https://c", "move: laps go to the new sheet")
     win._completing.clear()
-    change_to(A, "이전 시트에 남기기")
+    change_to(A, "이전 저장 위치에 남기기")
     dlg = ui.SettingsDialog(win)
     dlg.move_old_laps()
     dlg.top.destroy()
@@ -464,15 +600,45 @@ else:
     win._upload_done(lap, HOLD, None, A)
     check(n == 3 and len(logs) == n and not any("sound" in x for x in logs), "a lap on hold is told once, without a sound")
     win._upload_done(lap, dict(SAVED, prev=101.0), None, A)
-    check("sound True" in logs and any(x.startswith("시트 저장") for x in logs), "and celebrated when it is finally saved")
+    check("sound True" in logs and any(x.startswith("기록 저장") for x in logs), "and celebrated when it is finally saved")
     logs.clear()
     win.sheet_ok, win.best_key, win.best = True, ("LMU", "Spa", "M4"), {"state": "none"}
     win._upload_done(lap, None, "gone", B)
     win._upload_done(lap, SAVED, None, B)
-    check(win.sheet_ok and win.best == {"state": "none"} and any("이전 시트에 저장" in x for x in logs), "answers of the old sheet don't touch the one in use")
+    check(win.sheet_ok and win.best == {"state": "none"} and any("이전 저장 위치에 저장" in x for x in logs), "answers of the old sheet don't touch the one in use")
     win._best_loaded(B, win.best_key, {"best": 90.0}, None)
     check(win.best == {"state": "none"}, "a late circuit best from the old sheet is ignored")
     win.uploader.close()
+
+    # file mode, and a new user's first choice
+    win.uploader.queue.clear()
+    XL2 = os.path.join(folder, "new.xlsx")
+    dlg = ui.SettingsDialog(win)
+    dlg.v_mode.set("file")
+    dlg.file.delete(0, "end")
+    dlg.file.insert(0, XL2[:-5])
+    dlg.save()
+    check(conf.target == config.FILE + XL2 and os.path.exists(XL2) and config.Config.load().target == conf.target, "the settings switch to an Excel file")
+    check(conf.url == A and conf.secret == "a", "and keep the sheet's address for switching back")
+    dlg = ui.SettingsDialog(win)
+    dlg.file.delete(0, "end")
+    dlg.file.insert(0, os.path.join(folder, "other.xlsx"))
+    dlg.save()
+    check(dlg.top.winfo_exists() and conf.target == config.FILE + XL2, "another Excel file is refused")
+    dlg.top.destroy()
+    conf.mode, conf.url, conf.secret, conf.file_path = "sheet", "", "", ""
+    ui.choose_file = lambda parent, current="": XL2
+    ui.WelcomeDialog(win).use_file()
+    check(conf.target == config.FILE + XL2, "first start: Excel file")
+    conf.mode, conf.file_path = "sheet", ""
+    ui.WelcomeDialog(win).use_sheet()
+    dlg = win.settings
+    guide = [w for w in dlg.top.winfo_children() if isinstance(w, tk.Toplevel)]
+    check(len(guide) == 1 and dlg.v_mode.get() == "sheet", "first start: own Google sheet opens the steps")
+    ui.SheetGuide(dlg).copy()
+    made = dlg.secret.get()
+    check(len(made) >= 12 and f'const SECRET = "{made}";' in root.clipboard_get() and config.Config.load().secret == made, "the copied code has a new password")
+    dlg.top.destroy()
     root.destroy()
 sheets.urllib.request.urlopen = real_urlopen
 

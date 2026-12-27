@@ -2,7 +2,7 @@
  * 레이싱 랩타임 자동 기록기 (LMU · 오토모빌리스타2) — 구글시트 연결용 Apps Script v4
  *
  * - LMU 기록: 이 파일의 'LMU' 탭 (서킷 + 차량 한 줄). 차량별 탭은 차량탭.gs 가 자동으로 만들어 줌
- * - 오모빌2 기록: 별도 파일(AMS2_FILE_ID)의 '오모빌2' 탭
+ * - 오모빌2 기록: 별도 파일(AMS2_FILE_ID)의 '오모빌2' 탭. AMS2_FILE_ID 가 비어 있으면 이 파일의 '오모빌2' 탭
  * - 더 빠른 기록일 때만 그 줄 전체(랩타임 + 세팅)를 바꿈
  * - '이름 바꾸기' 탭: 게임 속 서킷/차량 이름 → 시트 이름 연결
  * - LMU 등급: 공개 'LMU laptimes spreadsheet'(REF_CSV_URL)의 ~100% 랩을 실시간으로 읽어 기준으로 씀 (100% = D1, 101% = D2 …)
@@ -17,6 +17,7 @@
  */
 const SECRET = '__SECRET__';
 const VERSION = 4;  // 앱(config.py 의 SERVER_VERSION)이 옛 코드인지 알아보는 번호
+// 오모빌2 기록을 따로 두는 파일. 비우면 이 시트의 '오모빌2' 탭에 저장 (다른 사람에게 주는 코드는 비워서 만듦)
 const AMS2_FILE_ID = '1IQQxOaHezNY6dgQAea2slIuzn-ag1iqn21VS4Sk3Pdg';
 const ALIAS_SHEET = '이름 바꾸기';
 // LMU 기준 랩 (Ohne Speed 의 LMU laptimes spreadsheet, Laptimes 탭) — 공개 시트라 비밀값 아님
@@ -68,6 +69,7 @@ function handle_(p) {
   try {
     const secret = secret_();
     if (!p || !secret || p.secret !== secret) return out_({ ok: false, error: '비밀번호가 맞지 않습니다' });
+    if (typeof prepareSheet_ === 'function') prepareSheet_();  // 빈 새 시트면 탭부터 만듦 (시트준비.gs)
     switch (p.action) {
       case 'ping': return out_(ping_());
       case 'record': return out_(withLock_(function () { return record_(p); }));
@@ -82,15 +84,19 @@ function handle_(p) {
 function ping_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let ams2 = null;
-  try { ams2 = SpreadsheetApp.openById(AMS2_FILE_ID).getName(); } catch (e) {}
+  try { ams2 = ams2File_().getName(); } catch (e) {}
   return { ok: true, version: VERSION, name: ss.getName(), url: ss.getUrl(), ams2: ams2 };
 }
 
 /* ---------- 시트 찾기 ---------- */
 
+function ams2File_() {
+  return AMS2_FILE_ID ? SpreadsheetApp.openById(AMS2_FILE_ID) : SpreadsheetApp.getActiveSpreadsheet();
+}
+
 function targetSheet_(game) {
   if (game === 'AMS2') {
-    const sh = SpreadsheetApp.openById(AMS2_FILE_ID).getSheetByName('오모빌2');
+    const sh = ams2File_().getSheetByName('오모빌2');
     if (!sh) throw new Error("오모빌2 파일에 '오모빌2' 탭이 없습니다");
     return sh;
   }
@@ -384,6 +390,7 @@ function regradeLmu() {
   console.log('등급을 다시 매긴 줄: ' + n);
 }
 
+// <개인용> 다른 사람에게 주는 코드에는 넣지 않음 (tools/make_sheet_code.py)
 /**
  * 편집기에서 실행: 이름만 다르게 들어가 둘로 나뉜 같은 차의 LMU 기록을 하나로 합침.
  * [게임 속 이름, 합칠 시트 이름] 쌍. 같은 서킷에 둘 다 있으면 더 빠른 기록(세팅 포함)을 남김.
@@ -467,6 +474,7 @@ function deleteRowKeepGroups_(sh, rows, i, groupCols) {
   });
 }
 
+// </개인용>
 /** '이름 바꾸기' 탭에 연결 줄 추가 (같은 게임 속 이름이 있으면 오른쪽 칸만 채움) */
 function addAlias_(game, kind, name, target) {
   const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(ALIAS_SHEET);
@@ -529,10 +537,34 @@ function findRow_(rows, circuit, car) {
   return null;
 }
 
+/** 처음 달리는 서킷이면 '트랙 목록' 탭의 이름(B열)을 씀. 그래야 차량 탭의 그 트랙 줄에 기록이 나옴 */
+function listedTrack_(names) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('트랙 목록');
+  if (!sh || sh.getLastRow() < 2) return null;
+  const rows = sh.getRange(2, 1, sh.getLastRow() - 1, 2).getDisplayValues().filter(function (r) { return r[0] && r[1]; });
+  const refs = rows.map(function (r) { return r[0]; });
+  const known = names.filter(function (n) { return norm_(n); });
+  for (let i = 0; i < known.length; i++) {
+    const n = norm_(known[i]);
+    const same = rows.filter(function (r) { return norm_(r[0]) === n || norm_(r[1]) === n; })[0];
+    if (same) return same[1];
+    const t = guessRefTrack_([known[i]], refs);
+    if (!t) continue;
+    // 목록에 없는 레이아웃을 기본 레이아웃 줄에 섞지 않음
+    const layout = norm_((String(t).match(/\((.*)\)$/) || [])[1]);
+    const named = layout && (REF_LAYOUT_WORDS[layout] || [layout]).some(function (w) { return n.indexOf(w) >= 0; });
+    const rest = n.replace('international', '');  // 'national' 은 레이아웃, 'international' 은 아님
+    if (!named && (digits_(n) || LAYOUT_WORDS.some(function (w) { return rest.indexOf(w) >= 0; }))) continue;
+    return rows[refs.indexOf(t)][1];
+  }
+  return null;
+}
+
 function resolve_(p, rows) {
   const game = p.game === 'AMS2' ? 'AMS2' : 'LMU';
   const circuits = rows.map(function (r) { return r.circuit; });
-  const circuit = matchName_([p.circuit, p.circuitAlt], circuits, aliases_(game, '서킷'), '서킷', game) || p.circuit;
+  const circuit = matchName_([p.circuit, p.circuitAlt], circuits, aliases_(game, '서킷'), '서킷', game)
+    || (game === 'LMU' && listedTrack_([p.circuit, p.circuitAlt])) || p.circuit;
   const carsHere = rows.filter(function (r) { return norm_(r.circuit) === norm_(circuit); }).map(function (r) { return r.car; });
   const allCars = rows.map(function (r) { return r.car; });
   const carAlias = aliases_(game, '차량');
@@ -606,6 +638,7 @@ function record_(p) {
       if (rowNum > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 20);  // 표가 끝까지 찼을 때
       sh.getRange(rowNum, L.col('서킷') + 1).setValue(k.circuit);
       if (L.col('클래스') >= 0) sh.getRange(rowNum, L.col('클래스') + 1).setValue(cls);
+      sh.getRange(rowNum, 1, 1, L.lastCol).setBorder(null, null, true, null, null, null, '#404040', SpreadsheetApp.BorderStyle.SOLID_MEDIUM);
     }
     sh.getRange(rowNum, L.col('차량') + 1).setValue(k.car);
   } else {
@@ -669,6 +702,7 @@ function setupHelperTabs() {
   }
 }
 
+// <개인용>
 /** 오모빌2 새 파일: IMPORTRANGE 를 값으로 바꾸고, 원래 파일의 숨긴 '오모빌2' 탭은 지움 */
 function finishAms2Move() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -687,3 +721,4 @@ function finishAms2Move() {
     ss.deleteSheet(src);
   }
 }
+// </개인용>
