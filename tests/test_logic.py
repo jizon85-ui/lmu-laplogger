@@ -677,6 +677,91 @@ if sys.platform == "win32":
     block.close()
     check(sr.read() is None, "a game that closed is noticed")
 
+# --- update: which release counts, checksum, swap and going back
+import hashlib  # noqa: E402
+
+from laplogger import update  # noqa: E402
+
+NEW_EXE = b"new version" * 1000
+
+
+def release_json(**asset):
+    a = {"name": "LapLogger.exe", "state": "uploaded", "size": len(NEW_EXE), "digest": "sha256:" + hashlib.sha256(NEW_EXE).hexdigest(),
+         "browser_download_url": update.DOWNLOADS + "build-30/LapLogger.exe", **asset}
+    return {"tag_name": "build-30", "assets": [a]}
+
+
+rel = update.newer_release(release_json(), "28")
+check(rel and rel.build == 30, "a newer release is offered")
+check(not update.newer_release(release_json(), "30") and not update.newer_release(release_json(), "31"), "the same or an older one is not")
+check(update.newer_release(dict(release_json(), tag_name="build-100"), "99").build == 100, "build numbers are compared as numbers")
+check(not update.newer_release(release_json(), "dev"), "a copy run from source is never updated")
+check(not update.newer_release({"tag_name": "build-30", "assets": []}, "28") and not update.newer_release(release_json(digest=None), "28"),
+      "a release without a finished, checksummed exe waits")
+check(not update.newer_release(release_json(browser_download_url="https://example.com/LapLogger.exe"), "28"), "only files of this repository")
+
+real_exe, real_open, real_start = sys.executable, update._open, update._start
+upd = tempfile.mkdtemp()
+sys.executable = os.path.join(upd, "LapLogger.exe")
+
+
+def content(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+with open(sys.executable, "wb") as fh:
+    fh.write(b"old version")
+update._open = lambda url, timeout: io.BytesIO(NEW_EXE[:-1])
+try:
+    update.download(rel)
+    check(False, "a damaged download is refused")
+except update.UpdateError as e:
+    check(not e.manual and os.listdir(upd) == ["LapLogger.exe"], "a damaged download is refused and removed")
+update._open = lambda url, timeout: io.BytesIO(NEW_EXE)
+percents = []
+update.download(rel, percents.append)
+check(content(update.new_path()) == NEW_EXE and percents[-1] == 100, "the new exe is downloaded")
+
+
+class Started:
+    def __init__(self, code):
+        self.returncode = code
+
+    def poll(self):
+        return self.returncode
+
+
+started = []
+
+
+def start_ok(args):
+    started.append(args)
+    update.report_ready()
+    return Started(None)
+
+
+def start_blocked(args):
+    raise OSError("blocked")
+
+
+for name, start in (("can't be started", start_blocked), ("ends at once", lambda args: Started(1))):
+    update._start = start
+    update.download(rel)
+    try:
+        update.install(False)
+        check(False, "the old exe comes back")
+    except update.UpdateError as e:
+        check(e.manual and content(sys.executable) == b"old version" and os.listdir(upd) == ["LapLogger.exe"], f"the old exe comes back if the new one {name}")
+update._start = start_ok
+update.download(rel)
+update.install(True)
+check(content(sys.executable) == NEW_EXE and content(update.old_path()) == b"old version", "the new exe takes its place")
+check(started == [[sys.executable, "--updated", "--tray"]], "and is started in the tray if the window was hidden")
+update.cleanup()
+check(os.listdir(upd) == ["LapLogger.exe"] and not os.path.exists(update.ready_path()), "nothing is left behind")
+sys.executable, update._open, update._start = real_exe, real_open, real_start
+
 from laplogger import theme  # noqa: E402
 
 check(any(f.endswith(".ttf") for f in os.listdir(theme.asset_dir("fonts"))), "number font bundled")
