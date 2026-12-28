@@ -168,7 +168,7 @@ def prepare(google: Google, sheet: str):
     """Adds the record tabs that are missing. Tabs that are there are never changed."""
     for again in (True, False):
         tabs = _tabs(google, sheet)
-        missing = [t for t in (ALIAS_TAB, TRACK_TAB, LMU_TAB, AMS2_TAB) if t not in tabs]
+        missing = [t for t in (LMU_TAB, AMS2_TAB, ALIAS_TAB, TRACK_TAB) if t not in tabs]  # Google opens the first tab: the records
         if not missing:
             break
         requests, blank = [], None

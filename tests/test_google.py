@@ -81,7 +81,7 @@ check(page_has("승인을 받았어요"), "the browser says to go back; other vi
 check(google_auth.email(S1) == ME and gsheets.page_url(S1).endswith("?authuser=me%40example.com"), "the account is remembered")
 
 tabs = {t.props["title"]: t for t in g.files[S1]["tabs"]}
-check(list(tabs) == ["이름 바꾸기", "트랙 목록", "LMU", "오모빌2"], "all tabs are there and the empty first one is gone")
+check(list(tabs) == ["LMU", "오모빌2", "이름 바꾸기", "트랙 목록"], "all tabs are there, the records first, and the empty first one is gone")
 for title, groups in (("LMU", sheet_format.LMU_GROUPS), ("오모빌2", sheet_format.AMS2_GROUPS)):
     grid = tabs[title].grid()
     check(grid[1] == [h for _, _, hs in groups for h in hs] and [x for x in grid[0] if x] == [x for x, _, _ in groups], f"{title}: same table as the Excel file")
