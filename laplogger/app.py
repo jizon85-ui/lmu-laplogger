@@ -417,7 +417,7 @@ class App:
         self.update_bar.pack(fill="x", after=self.head_line)
 
     def start_update(self, downloaded: bool = False):
-        """Download the new exe, let it take this one's place and quit. downloaded: the file is already there (selftest)."""
+        """Download the new exe, start it and quit so it can take this one's place. downloaded: the file is already there (selftest)."""
         if self.updating:
             return
         self.updating = True
@@ -1280,7 +1280,7 @@ def single_instance(wait: float = 0.0) -> bool:
 
 
 def selftest_update() -> int:
-    """Install the LapLogger.exe.new lying next to this exe (release workflow, on the finished exe)."""
+    """Install the LapLogger.new.exe lying next to this exe (release workflow, on the finished exe)."""
     single_instance()  # the new copy has to wait for this one, like in real use
     app = App(start_hidden=False)
     result = []
@@ -1338,10 +1338,13 @@ def main():
     if "--selftest-update" in sys.argv:
         sys.exit(selftest_update())
     log.info("start build %s", BUILD)
-    updated = "--updated" in sys.argv
-    if updated:
+    if "--install" in sys.argv[:-1]:  # the freshly downloaded exe, started by the old version
         update.report_ready()  # the old version closes now
-    if not single_instance(wait=60.0 if updated else 0.0):
+        if single_instance(wait=60.0):
+            update.take_over(sys.argv[sys.argv.index("--install") + 1], "--tray" in sys.argv)
+        return
+    updated, failed = "--updated" in sys.argv, "--update-failed" in sys.argv
+    if not single_instance(wait=60.0 if updated or failed else 0.0):
         root = tk.Tk()
         root.withdraw()
         messagebox.showinfo(cfg.APP_TITLE, "이미 실행 중이에요. 트레이 아이콘을 확인하세요.")
@@ -1350,7 +1353,9 @@ def main():
     if update.supported():
         threading.Thread(target=update.cleanup, daemon=True).start()
     # after an update the window comes back the way it was, whatever the start setting says
-    app = App(start_hidden="--tray" in sys.argv or (config.start_hidden and not updated))
+    app = App(start_hidden="--tray" in sys.argv or (config.start_hidden and not (updated or failed)))
     if updated:
         app.add_log((f"새 버전으로 바꿨어요 (build {BUILD})", "good"))
+    if failed:
+        app._update_failed(update.UpdateError("앱 파일을 바꿀 수 없어요", manual=True))
     app.run()

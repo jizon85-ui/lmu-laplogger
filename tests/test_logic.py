@@ -682,7 +682,7 @@ import hashlib  # noqa: E402
 
 from laplogger import update  # noqa: E402
 
-NEW_EXE = b"new version" * 1000
+NEW_EXE = b"MZ new version" * 1000
 
 
 def release_json(**asset):
@@ -750,14 +750,34 @@ for name, start in (("can't be started", start_blocked), ("ends at once", lambda
     update.download(rel)
     try:
         update.install(False)
-        check(False, "the old exe comes back")
+        check(False, "a new exe that doesn't run is refused")
     except update.UpdateError as e:
-        check(e.manual and content(sys.executable) == b"old version" and os.listdir(upd) == ["LapLogger.exe"], f"the old exe comes back if the new one {name}")
+        check(e.manual and content(sys.executable) == b"old version" and os.listdir(upd) == ["LapLogger.exe"], f"nothing changes if the new exe {name}")
 update._start = start_ok
 update.download(rel)
 update.install(True)
-check(content(sys.executable) == NEW_EXE and content(update.old_path()) == b"old version", "the new exe takes its place")
-check(started == [[sys.executable, "--updated", "--tray"]], "and is started in the tray if the window was hidden")
+exe, new = sys.executable, update.new_path()
+check(started == [[new, "--install", exe, "--tray"]] and content(exe) == b"old version", "the new exe is started before anything is replaced")
+
+# from here on in the new program
+started.clear()
+sys.executable = new
+real_copy = update.shutil.copyfile
+
+
+def disk_full(src, dst):
+    with open(dst, "wb") as fh:
+        fh.write(b"half")
+    raise OSError("disk full")
+
+
+update.shutil.copyfile = disk_full
+update.take_over(exe, False)
+check(content(exe) == b"old version" and started.pop() == [exe, "--update-failed"], "the old exe comes back if the new one can't be copied")
+update.shutil.copyfile = real_copy
+update.take_over(exe, True)
+check(content(exe) == NEW_EXE and started.pop() == [exe, "--updated", "--tray"], "the new exe takes its place and starts in the tray if the window was hidden")
+sys.executable = exe
 update.cleanup()
 check(os.listdir(upd) == ["LapLogger.exe"] and not os.path.exists(update.ready_path()), "nothing is left behind")
 sys.executable, update._open, update._start = real_exe, real_open, real_start

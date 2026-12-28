@@ -51,16 +51,20 @@ jobs:
           try {
             Copy-Item dist/LapLogger.exe $exe
             $before = (Get-FileHash $exe).Hash
-            Set-Content "$exe.new" "not a program"
+            $newExe = Join-Path $dir "LapLogger.new.exe"
+            Set-Content $newExe "not a program"
             if ((Update) -ne 1) { throw "a broken file was accepted" }
-            if ((Get-FileHash $exe).Hash -ne $before -or (Test-Path "$exe.old")) { throw "the old exe did not come back" }
+            Copy-Item "$env:SystemRoot/System32/where.exe" $newExe  # a program that ends at once
+            if ((Update) -ne 1) { throw "a program that doesn't stay was accepted" }
+            if ((Get-FileHash $exe).Hash -ne $before -or (Test-Path "$exe.old")) { throw "the old exe was touched" }
             # the same program with a few bytes more, to tell the two apart
-            [IO.File]::WriteAllBytes("$exe.new", [IO.File]::ReadAllBytes($exe) + [byte[]]::new(16))
-            $new = (Get-FileHash "$exe.new").Hash
+            [IO.File]::WriteAllBytes($newExe, [IO.File]::ReadAllBytes($exe) + [byte[]]::new(16))
+            $new = (Get-FileHash $newExe).Hash
             if ((Update) -ne 0) { throw "the update failed" }
+            for ($i = 0; $i -lt 90 -and ((Test-Path "$exe.old") -or (Test-Path $newExe)); $i++) { Start-Sleep 1 }
+            Get-ChildItem $dir
+            if (@(Get-ChildItem $dir).Count -ne 1) { throw "files were left behind" }
             if ((Get-FileHash $exe).Hash -ne $new) { throw "the new exe is not in place" }
-            for ($i = 0; $i -lt 60 -and (Test-Path "$exe.old"); $i++) { Start-Sleep 1 }
-            if (Test-Path "$exe.old") { throw "the old exe was not removed" }
             if (-not (Running)) { throw "the new version is not running" }
             if (-not (Select-String "$env:APPDATA/LMU_LapLogger/laplogger.log" -Pattern "새 버전으로 바꿨어요" -Encoding utf8)) { throw "the new version did not open" }
           } finally {

@@ -1,8 +1,9 @@
 """Find a newer release on GitHub and put it in place of this exe.
 
-Windows lets a running exe be renamed but not overwritten, so the new file is downloaded next to it
-("LapLogger.exe.new"), the running one steps aside ("LapLogger.exe.old") and the new one is started.
-The old program leaves only after the new one has said it is up; otherwise the old file is put back.
+The new file is downloaded next to it ("LapLogger.new.exe") and started from there. Once it has said that
+it works, the old program quits; the new one then moves the old file aside ("LapLogger.exe.old"), copies
+itself into its place and starts that copy. A one-file exe reads its modules from its own path for as long
+as it runs, so the file of a running program is never exchanged.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import http.client
 import json
 import logging
 import os
+import shutil
 import ssl
 import subprocess
 import sys
@@ -82,11 +84,7 @@ def check() -> Release | None:
 
 
 def new_path() -> str:
-    return sys.executable + ".new"
-
-
-def old_path() -> str:
-    return sys.executable + ".old"
+    return os.path.splitext(sys.executable)[0] + ".new.exe"
 
 
 def ready_path() -> str:
@@ -156,25 +154,18 @@ def _stop(proc: subprocess.Popen):
 
 
 def install(hidden: bool):
-    """Swap in the downloaded exe and start it. Returns once it runs; then this program has to quit.
+    """Start the downloaded exe. Returns once it runs; then this program has to quit so it can take over.
 
-    Raises UpdateError with the old exe back in its place if the new one doesn't come up.
+    Raises UpdateError if it doesn't come up. Nothing has been changed by then.
     """
-    # modules are read from the exe's own path, so load the late ones before another file sits there
-    from . import filestore  # noqa: F401
-
-    exe, old = sys.executable, old_path()
-    _remove(ready_path())
-    try:
-        if not _remove(old):
-            raise OSError("old file is in use")
-        os.rename(exe, old)
-    except OSError as e:
-        raise UpdateError("앱 파일을 바꿀 수 없어요", manual=True) from e
+    new = new_path()
     proc = None
     try:
-        os.rename(new_path(), exe)
-        proc = _start([exe, "--updated"] + (["--tray"] if hidden else []))
+        _remove(ready_path())
+        with open(new, "rb") as f:
+            if f.read(2) != b"MZ":  # Windows would show a message box and wait
+                raise OSError("not a program")
+        proc = _start([new, "--install", sys.executable] + (["--tray"] if hidden else []))
         end = time.monotonic() + START_WAIT
         while not os.path.exists(ready_path()):
             if proc.poll() is not None:
@@ -183,21 +174,38 @@ def install(hidden: bool):
                 raise OSError("new exe did not report")
             time.sleep(0.1)
     except OSError as e:
-        log.exception("update failed; going back")
+        log.exception("new version doesn't start")
         if proc is not None and proc.poll() is None:
             _stop(proc)
-        _put_back(old, exe)
-        raise UpdateError("새 버전이 켜지지 않아 원래 버전으로 되돌렸어요", manual=True) from e
+        _remove(new)
+        raise UpdateError("새 버전이 켜지지 않아 지금 버전을 그대로 써요", manual=True) from e
 
 
-def _put_back(old: str, exe: str):
-    for _ in range(20):
+def take_over(exe: str, hidden: bool):
+    """Runs in the new exe after the old program has quit: put a copy in the old one's place and start it."""
+    old, moved = exe + ".old", False
+    tray = ["--tray"] if hidden else []
+    try:
+        _retry(lambda: os.replace(exe, old))
+        moved = True
+        shutil.copyfile(sys.executable, exe)
+        _start([exe, "--updated"] + tray)
+    except OSError:
+        log.exception("update failed; going back")
+        if moved:
+            _retry(lambda: os.replace(old, exe))
+        _start([exe, "--update-failed"] + tray)
+
+
+def _retry(action, tries: int = 20):
+    """A file may stay locked for a moment after its program has ended, or while a virus scanner reads it."""
+    for left in reversed(range(tries)):
         try:
-            os.replace(old, exe)
-            return
-        except OSError:  # the stopped exe may stay locked for a moment
+            return action()
+        except OSError:
+            if not left:
+                raise
             time.sleep(0.5)
-    raise UpdateError(f"원래 파일로 되돌리지 못했어요. {os.path.basename(old)} 파일 이름에서 .old를 지워 주세요", manual=True)
 
 
 def report_ready():
@@ -209,9 +217,9 @@ def report_ready():
 
 
 def cleanup():
-    """Delete what an update left behind. The old exe stays locked until its process is gone."""
+    """Delete what an update left behind. They stay locked until their processes are gone."""
     _remove(ready_path())
-    for path in (new_path(), old_path()):
+    for path in (new_path(), sys.executable + ".old"):
         for _ in range(60):
             if _remove(path):
                 break
