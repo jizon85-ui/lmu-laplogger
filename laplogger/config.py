@@ -7,8 +7,11 @@ import os
 import sys
 from dataclasses import asdict, dataclass
 
-APP_NAME = "LMU_LapLogger"
-APP_TITLE = "랩타임 자동 기록기"
+from .build_info import TEST
+
+# folder of the settings, and name of the autostart entry
+APP_NAME = "LMU_LapLogger" + ("_Test" if TEST else "")
+APP_TITLE = "랩타임 자동 기록기" + (" (시험용)" if TEST else "")
 VERSION = "3.2.0"
 FILE = "file:"  # start of a target that is an Excel file
 GSHEET = "gsheet:"  # start of a target that is a Google sheet this app made itself (its id follows)
