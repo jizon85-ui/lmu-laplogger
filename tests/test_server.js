@@ -213,5 +213,190 @@ check(listed('Monza Curva Grande Circuit') === 'Monza Curva Grande Circuit' && l
   check(!ss.getSheetByName('오모빌2'), 'tabs are made only once');
 }
 
+// --- a first setup that stops halfway, and sheets the older code left unfinished (issue #87)
+{
+  const code = fs.readFileSync(path.join(__dirname, '..', 'assets', 'sheet', 'sheet_code.gs'), 'utf8');
+  const NAMES = '이름 바꾸기,트랙 목록,LMU,오모빌2';
+  /** A pretend Google sheet that counts writes. fail = (tab, method, nth write overall) => true to break that call */
+  function world({ ready, ams2File = '', tabs = {}, first = '시트1' } = {}) {
+    const w = { writes: 0, inserted: [], deleted: [], fail: null, locked: false, lockFree: true, log: [], onLock: null, props: { SECRET: 'mine' } };
+    if (ready) w.props.READY = ready;
+    const wrote = (tab, what) => {
+      if (!w.locked) throw new Error('write without the lock: ' + what);
+      w.writes++;
+      w.log.push(tab + '.' + what);
+      if (w.fail && w.fail(tab, what, w.writes)) throw new Error('서비스 오류');
+    };
+    class T {
+      constructor(name, rows = []) { this.name = name; this.cells = {}; this.cols = Math.max(26, ...rows.map((r) => r.length)); this.rows = 1000; this.frozen = 0; this.merges = [];
+        rows.forEach((r, i) => r.forEach((v, j) => { if (v !== '') this.cells[`${i + 1},${j + 1}`] = v; })); }
+      used(k) { return Math.max(0, ...Object.keys(this.cells).map((x) => +x.split(',')[k])); }
+      getName() { return this.name; }
+      getLastRow() { return this.used(0); }
+      getLastColumn() { return this.used(1); }
+      getMaxColumns() { return this.cols; }
+      getMaxRows() { return this.rows; }
+      getFrozenRows() { return this.frozen; }
+      setFrozenRows(n) { wrote(this.name, 'setFrozenRows'); this.frozen = n; }
+      insertColumnsAfter(_, n) { wrote(this.name, 'insertColumnsAfter'); this.cols += n; }
+      insertRowsAfter(_, n) { wrote(this.name, 'insertRowsAfter'); this.rows += n; }
+      insertRowBefore(at) {
+        wrote(this.name, 'insertRowBefore');
+        const next = {};
+        Object.keys(this.cells).forEach((k) => { const [r, c] = k.split(',').map(Number); next[`${r >= at ? r + 1 : r},${c}`] = this.cells[k]; });
+        this.cells = next; this.rows++;
+      }
+      appendRow(v) { wrote(this.name, 'appendRow'); const r = this.getLastRow() + 1; v.forEach((x, j) => { if (x !== '') this.cells[`${r},${j + 1}`] = x; }); }
+      text(r, n) { return Array.from({ length: n }, (_, j) => String(this.cells[`${r},${j + 1}`] ?? '')); }
+      getRange(r, c, h = 1, width = 1) {
+        if (!(r > 0 && c > 0 && h > 0 && width > 0) || r + h - 1 > this.rows || c + width - 1 > this.cols) throw new Error('outside the sheet');
+        const read = (f) => Array.from({ length: h }, (_, i) => Array.from({ length: width }, (_, j) => f(this.cells[`${r + i},${c + j}`] ?? '')));
+        const formula = (v) => typeof v === 'string' && v[0] === '=';
+        const put = (vals) => vals.forEach((row, i) => row.forEach((v, j) => { if (v === '') delete this.cells[`${r + i},${c + j}`]; else this.cells[`${r + i},${c + j}`] = v; }));
+        const range = {
+          getValues: () => read((v) => (formula(v) ? '' : v)), getDisplayValues: () => read((v) => (formula(v) ? '' : String(v))),
+          getFormulas: () => read((v) => (formula(v) ? v : '')),
+          setValues: (v) => { wrote(this.name, 'setValues'); if (v.length !== h || v.some((x) => x.length !== width)) throw new Error('size'); put(v); return range; },
+          setValue: (v) => { wrote(this.name, 'setValue'); put([[v]]); return range; },
+          clearContent: () => { wrote(this.name, 'clearContent'); put(read(() => '')); return range; },
+          merge: () => { wrote(this.name, 'merge'); this.merges.push(`${r},${c},${h},${width}`); return range; },
+        };
+        ['setNumberFormat', 'setFontSize', 'setFontWeight', 'setFontColor', 'setBackground', 'setHorizontalAlignment', 'setVerticalAlignment', 'setWrap', 'setBorder']
+          .forEach((k) => { range[k] = () => { wrote(this.name, k); return range; }; });
+        return range;
+      }
+    }
+    ['setColumnWidth', 'setColumnWidths', 'setFrozenColumns'].forEach((k) => { T.prototype[k] = function () { wrote(this.name, k); }; });
+    w.T = T;
+    w.book = [new T(first)].concat(Object.keys(tabs).map((n) => new T(n, tabs[n])));
+    w.tab = (n) => w.book.find((t) => t.name === n) || null;
+    const ss = {
+      getSheets: () => w.book.slice(), getSheetByName: w.tab, getName: () => 'mine', getUrl: () => 'https://mine',
+      insertSheet: (n, at) => { if (w.tab(n)) throw new Error('같은 이름의 탭'); const t = new T(n); w.book.splice(at, 0, t); w.inserted.push(n); wrote(n, 'insertSheet'); return t; },
+      deleteSheet: (t) => { wrote(t.name, 'deleteSheet'); w.book.splice(w.book.indexOf(t), 1); w.deleted.push(t.name); },
+    };
+    const base = server().ctx;
+    w.opened = 0;
+    const ctx = Object.assign({}, { console: base.console, CacheService: base.CacheService, UrlFetchApp: base.UrlFetchApp, Utilities: base.Utilities,
+      Session: base.Session, ContentService: base.ContentService, Logger: { log() {} },
+      LockService: { getScriptLock: () => ({
+        tryLock: () => { if (!w.lockFree || w.locked) return false; if (w.onLock) { const f = w.onLock; w.onLock = null; f(); } w.locked = true; return true; },
+        releaseLock: () => { w.locked = false; } }) },
+      PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => w.props[k] ?? null, setProperty: (k, v) => { w.props[k] = v; } }) },
+      SpreadsheetApp: { getActiveSpreadsheet: () => ss, getActive: () => ss, flush: () => { if (w.fail && w.fail('', 'flush', w.writes)) throw new Error('flush 오류'); },
+        openById: () => { w.opened++; return { getName: () => 'other', getSheetByName: () => null }; }, BorderStyle: {} } });
+    vm.createContext(ctx);
+    vm.runInContext(code.replace("SECRET = '__SECRET__'", 'SECRET = "mine"').replace("const AMS2_FILE_ID = '';", `const AMS2_FILE_ID = '${ams2File}';`), ctx);
+    ctx.setupLapTabs = () => {};
+    w.post = (p) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(Object.assign({ secret: 'mine' }, p)) } }));
+    w.ping = () => w.post({ action: 'ping' });
+    w.lap = (o) => w.post(rec(o));
+    w.shape = () => JSON.stringify(w.book.map((t) => [t.name, t.cells, t.frozen, t.cols]));
+    return w;
+  }
+  const js = (name) => vm.runInNewContext(code.match(new RegExp(`^const ${name} = ([\\s\\S]*?^\\]);`, 'm'))[1]);
+  const rowsOf = (groups) => [groups.flatMap((g) => g[2].map((_, i) => (i ? '' : g[0]))), groups.flatMap((g) => g[2])];
+  const LMU = rowsOf(js('NEW_LMU_GROUPS')), AMS2 = rowsOf(js('NEW_AMS2_GROUPS'));
+  const whole = (w, n, want) => [0, 1].every((i) => w.tab(n).text(i + 1, want[i].length).join('|') === want[i].join('|'));
+  const good = (w) => whole(w, 'LMU', LMU) && whole(w, '오모빌2', AMS2) && w.tab('이름 바꾸기').text(1, 1)[0] === '게임 (LMU / AMS2)' && w.tab('트랙 목록').getLastRow() === 37;
+
+  let w = world(), a = w.ping();
+  const fresh = w.writes, clean = w.shape();
+  check(a.ok && good(w) && w.props.READY === '2' && w.book.map((t) => t.name).join() === NAMES, 'a clean first setup is finished and marked');
+  for (let i = 0; i < 3; i++) w.ping();
+  check(w.writes === fresh && w.shape() === clean, 'asking again changes nothing');
+  delete w.props.READY; w.ping();
+  check(w.writes === fresh && w.shape() === clean && w.props.READY === '2', 'even when the mark is lost, finished tabs are not written again');
+
+  // the reported case: the tab is made, then its first write fails
+  [['LMU', 'setNumberFormat'], ['LMU', 'setValues'], ['오모빌2', 'setNumberFormat'], ['이름 바꾸기', 'setValues'], ['트랙 목록', 'setValues']].forEach(([tab, what]) => {
+    w = world();
+    w.fail = (t, k) => t === tab && k === what;
+    a = w.ping();
+    const said = !a.ok && a.error.includes(tab) && /이어서/.test(a.error) && !w.props.READY;
+    w.fail = null;
+    check(said && w.ping().ok && good(w) && w.props.READY === '2' && w.inserted.length === 4, `${tab}: ${what} fails, the app is told, the next try finishes it`);
+  });
+  // every single write, one after another
+  let stuck = 0, marked = 0;
+  for (let n = 1; n <= fresh; n++) {
+    w = world();
+    let hit = false;
+    w.fail = (t, k, i) => !hit && k !== 'flush' && i === n && (hit = true);
+    if (w.ping().ok || w.props.READY) marked++;
+    if (!w.ping().ok || !good(w) || w.props.READY !== '2' || !w.lap({}).updated) stuck++;
+  }
+  check(stuck === 0 && marked === 0, `a failure at any of the ${fresh} writes can be resumed` + (stuck || marked ? ` (${stuck} stuck, ${marked} marked early)` : ''));
+  w = world(); w.fail = (t, k) => k === 'flush';
+  a = w.ping();
+  check(!a.ok && !w.props.READY && !w.locked, 'a failed flush leaves no mark and no lock');
+  w.fail = null;
+  check(w.ping().ok && good(w), 'and the next try succeeds');
+
+  // marked as ready by the older code although tabs are unfinished
+  w = world({ ready: '1', tabs: { '이름 바꾸기': [], '트랙 목록': [], LMU: [], 오모빌2: [] } });
+  check(w.ping().ok && good(w) && w.props.READY === '2' && !w.inserted.length && !w.deleted.length, 'empty tabs behind an old mark are filled in place');
+  w = world({ ready: '1', tabs: { '이름 바꾸기': [['LMU', '기준 서킷', 'Moon Base', 'Spa'], ['LMU', '차량', 'a', 'b', '내 메모']], LMU } });
+  w.tab('LMU').cols = LMU[0].length;
+  w.ping();
+  check(w.tab('이름 바꾸기').text(1, 1)[0] === '게임 (LMU / AMS2)' && w.tab('이름 바꾸기').text(2, 4).join() === 'LMU,기준 서킷,Moon Base,Spa' && w.tab('이름 바꾸기').text(3, 5).join() === 'LMU,차량,a,b,내 메모',
+    'links written where the title was missing move down one row, unchanged');
+  let bad = 0;
+  for (let g = 1; g < 12; g++) {
+    const cols = js('NEW_LMU_GROUPS').slice(0, g).reduce((n, x) => n + x[2].length, 0);
+    [[LMU[0].slice(0, cols), LMU[1].slice(0, cols)], [LMU[0].slice(0, cols + 1), LMU[1].slice(0, cols)]].forEach((part) => {
+      w = world({ ready: '1', tabs: { LMU: part } });
+      w.tab('LMU').cols = LMU[0].length;
+      if (!w.ping().ok || !whole(w, 'LMU', LMU)) bad++;
+    });
+  }
+  check(bad === 0, 'an old LMU tab that stopped after any group is completed');
+
+  // nothing of the user's is touched
+  const own = { '이름 바꾸기': [['게임', '종류', '게임 이름', '내 이름'], ['LMU', '차량', 'x', 'y', '메모']], '트랙 목록': [['트랙', '이름'], ['Spa', '스파']],
+    LMU: [LMU[0].concat('내 칸'), LMU[1].concat('메모'), ['Spa', 'LMGT3', 'BMW M4', '2:20.000']], 오모빌2: [['기록'], ['서킷', '차량', '베스트랩', '내 칸']] };
+  [undefined, '1'].forEach((ready) => {
+    w = world({ ready, tabs: own });
+    w.book.forEach((t) => { t.cols = 80; });
+    const was = w.shape();
+    check(w.ping().ok && w.shape() === was && w.writes === 0 && w.props.READY === '2', `records, own links, tracks, notes and columns stay as they are (${ready ? 'old mark' : 'no mark'})`);
+  });
+  const some = LMU.map((r) => r.slice(0, 7));
+  w = world({ ready: '1', tabs: { LMU: some.concat([['Spa', 'LMGT3', 'BMW M4', '2:20.000']]) } });
+  w.ping();
+  check(w.writes === 0, 'a short table that already has laps is left alone');
+  w = world({ ready: '1', tabs: { LMU: some } }); w.tab('LMU').frozen = 2; w.tab('LMU').cols = 60;
+  check(w.ping().ok && w.writes === 0, 'columns the user took out of a finished table are not put back');
+  w = world({ ready: '1', tabs: { LMU } });
+  check(w.ping().ok && !w.inserted.length, 'tabs the user deleted are not made again');
+
+  // a tab that is something else
+  w = world({ ready: '1', tabs: { '이름 바꾸기': [['게임']], '트랙 목록': [['트랙']], LMU, 오모빌2: [['장보기'], ['우유', '빵']] } });
+  w.tab('LMU').cols = LMU[0].length;
+  const was = w.shape();
+  a = w.ping();
+  check(!a.ok && /'오모빌2' 탭에 다른 내용/.test(a.error) && /이름을 바꾼/.test(a.error) && w.shape() === was && w.props.READY !== '2', 'an unknown table is reported and not touched');
+  check(w.lap({}).updated && !w.lap({ game: 'AMS2' }).ok, 'LMU laps are still saved meanwhile, AMS2 laps are refused');
+  w.tab('오모빌2').name = '장보기';
+  check(w.ping().ok && whole(w, '오모빌2', AMS2) && w.tab('장보기').text(2, 2).join() === '우유,빵' && w.props.READY === '2', 'renaming it as told solves it, and it is kept');
+  w = world({ tabs: { LMU: [['=A5']] } });
+  a = w.ping();
+  check(!a.ok && w.tab('LMU').cells['1,1'] === '=A5', 'a formula that shows nothing counts as content');
+
+  // two at once
+  w = world(); w.lockFree = false; a = w.ping();
+  check(!a.ok && /바빠서/.test(a.error) && w.writes === 0 && !w.props.READY, 'while another request sets up, this one waits and writes nothing');
+  w.lockFree = true;
+  let inner;
+  w.onLock = () => { inner = w.ping(); };
+  a = w.ping();
+  check(a.ok && inner.ok && w.inserted.length === 4 && w.writes === fresh && good(w), 'the one that got the lock second does not set up again');
+
+  // AMS2 kept in another file
+  w = world({ ams2File: 'other-file', tabs: { 오모빌2: [['숨긴 탭']] } });
+  a = w.ping();
+  check(a.ok && a.ams2 === 'other' && whole(w, 'LMU', LMU) && w.tab('오모빌2').text(1, 1)[0] === '숨긴 탭' && w.props.READY === '2', 'with a separate AMS2 file, no AMS2 tab is made or checked here');
+}
+
 if (failed) { console.log(failed + ' failed'); process.exit(1); }
 console.log('all good');

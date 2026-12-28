@@ -69,7 +69,7 @@ function handle_(p) {
   try {
     const secret = secret_();
     if (!p || !secret || p.secret !== secret) return out_({ ok: false, error: '비밀번호가 맞지 않습니다' });
-    if (typeof prepareSheet_ === 'function') prepareSheet_();  // 빈 새 시트면 탭부터 만듦 (시트준비.gs)
+    if (typeof prepareSheet_ === 'function') prepareSheet_(p);  // 빈 새 시트면 탭부터 만듦 (시트준비.gs)
     switch (p.action) {
       case 'ping': return out_(ping_());
       case 'record': return out_(withLock_(function () { return record_(p); }));
