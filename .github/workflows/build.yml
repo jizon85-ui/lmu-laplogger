@@ -21,10 +21,16 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m compileall -q laplogger
       - run: python tests/test_logic.py
+      - run: python tests/test_google.py
       - run: node tests/test_server.js
       - name: Stamp build number
         shell: bash
         run: echo 'BUILD = "${{ github.run_number }}"' > laplogger/build_info.py
+      - name: Add the Google OAuth client
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: python tools/stamp_google_client.py
       - run: pyinstaller --noconfirm --onefile --windowed --name LapLogger --icon assets/icon.ico --add-data "laplogger/vendor/LICENSE-pyLMUSharedMemory.txt;." --add-data "assets/sounds;sounds" --add-data "assets/fonts;fonts" --add-data "assets/sheet;sheet" run.py
       - name: Start the finished exe once
         shell: pwsh

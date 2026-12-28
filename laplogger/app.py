@@ -16,7 +16,7 @@ import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
 from . import config as cfg
-from . import sound, update
+from . import google_auth, gsheets, sound, update
 from .build_info import BUILD
 from .games import GameWatcher, fmt_delta, fmt_lap, grade_for, now_text, setup_labels, setup_values
 from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, asset_dir, card_image, load_fonts, num_family
@@ -170,7 +170,10 @@ class App:
         self.config = cfg.Config.load()
         self.events: queue.Queue = queue.Queue()
         self.watcher = GameWatcher()
+        self._completing: list = []  # [record, sheet address, password] of laps waiting for their garage setup
         self.uploader = Uploader(self.config, self._on_upload)
+        if self.config.google_sheet:
+            self._tidy_sign_ins()
         self.running = True
         self.tray = None
         self.status = None
@@ -180,7 +183,6 @@ class App:
         self._best_changed = False  # self.best got a newer lap since the last question to the sheet
         self._best_asked = 0.0
         self._sound_after_upload: set = set()  # laps that may still turn out to be a personal best
-        self._completing: list = []  # [record, sheet address, password] of laps waiting for their garage setup
         self._told: set = set()  # problems with waiting records that are already in the list
         self.sheet_ok = None  # None: checking, True / False: last answer
         self.sheet_url = ""  # the sheet's own address, or the Excel file's path
@@ -316,7 +318,9 @@ class App:
             return
         n, held = self.uploader.pending(), self.uploader.held()
         file = self.config.is_file
-        if held:
+        if self._last_error == google_auth.RECONNECT:
+            txt, color = "구글시트 다시 연결 필요 → 설정" + (f" · 대기 {n}개" if n else ""), BAD
+        elif held:
             txt, color = f"기록 {held}개 보류 중 · {'파일' if file else '시트'} 확인 필요", BAD if self.sheet_ok is False else AMBER
         elif n and n == self.uploader.elsewhere(self.config.target):
             txt, color = f"이전 저장 위치로 보낼 기록 {n}개 · 자동 재전송", AMBER
@@ -370,6 +374,8 @@ class App:
         self.sheet_ok = not err
         if err and err != self._last_error:
             self.add_log((f"{'파일 저장' if self.config.is_file else '구글시트 연결'} 문제: {err}", "bad"))
+            if err == google_auth.RECONNECT:
+                self.notify("구글시트 다시 연결", "설정에서 [다시 연결]을 눌러 주세요. 그동안의 기록은 이 PC에 보관해요.")
         self._last_error = err or ""
         self._refresh_sheet_label()
 
@@ -789,6 +795,9 @@ class App:
         if self.config.is_file:
             open_file(self.config.file_path, self.root)
             return
+        if self.config.is_google:
+            webbrowser.open(gsheets.page_url(self.config.google_sheet))
+            return
         if self.sheet_url.startswith("https://"):
             webbrowser.open(self.sheet_url)
             return
@@ -828,6 +837,62 @@ class App:
                 entry[1:] = after
         self.uploader.switch(before, after, move)
         self._refresh_sheet_label()
+
+    # ------------------------------------------------------------ the sheet the app makes itself
+    def _tidy_sign_ins(self):
+        """Forget Google accounts that neither the settings nor a waiting lap needs."""
+        targets = [e["target"] for e in list(self.uploader.queue)] + [e[1] for e in self._completing]
+        used = {t[len(cfg.GSHEET):] for t in targets if t.startswith(cfg.GSHEET)} | {self.config.google_sheet}
+        try:
+            google_auth.keep_only(used)
+        except OSError:
+            log.exception("old sign-ins not removed")
+
+    def use_google(self, sheet: str, parent) -> str:
+        """Save to this sheet from now on. "" when done, otherwise why not. Records already saved elsewhere stay there."""
+        c = self.config
+        before, after, move = (c.target, c.secret), (cfg.GSHEET + sheet, c.secret), False
+        waiting = self.waiting_elsewhere(after[0])
+        problem = ""
+        if after != before and waiting:
+            choice = ask_waiting_laps(parent, waiting)
+            problem = "" if choice else "저장 위치를 바꾸지 않았어요"
+            move = choice == "move"
+        if not problem:
+            old = (c.mode, c.google_sheet)
+            c.mode, c.google_sheet = "google", sheet
+            try:
+                c.save()
+            except OSError as e:
+                c.mode, c.google_sheet = old
+                problem = f"설정을 저장하지 못했어요: {e}"
+        if not problem:
+            if after != before:
+                self.switch_sheet(before, after, move)
+            self.settings_changed()
+        self._tidy_sign_ins()
+        return problem
+
+    def disconnect_google(self) -> str:
+        """Forget the sign-in on this PC. The sheet and laps that still have to be sent are kept."""
+        c = self.config
+        before, sheet = (c.target, c.secret), c.google_sheet
+        c.google_sheet = ""
+        try:
+            c.save()
+        except OSError as e:
+            c.google_sheet = sheet
+            return f"설정을 저장하지 못했어요: {e}"
+        try:
+            google_auth.keep_only(())
+        except OSError as e:
+            log.exception("sign-in not removed")
+            return f"이 PC에 저장된 구글 연결을 지우지 못했어요: {e}"
+        finally:
+            if c.is_google:
+                self.switch_sheet(before, (c.target, c.secret), False)
+                self.settings_changed()
+        return ""
 
     def settings_changed(self):
         """New address or password: check it and ask for the circuit best again."""
@@ -890,6 +955,7 @@ class App:
         self.root.mainloop()
 
 
+NOT_CONNECTED = "먼저 [구글시트 연결]을 눌러 주세요"
 OLD_SERVER = "구글시트 쪽 코드가 옛 버전이에요. 새 Code.gs로 다시 배포해 주세요"
 
 
@@ -949,6 +1015,11 @@ def big_button(parent, text, note, cmd):
     tk.Label(parent, text=note, bg=BG, fg=MUTED, font=(UI, 9), justify="left", anchor="w", wraplength=400).pack(fill="x", pady=(4, 6))
 
 
+def primary_button(parent, text, cmd):
+    return tk.Button(parent, text=text, command=cmd, bg=SKY, fg=INK, activebackground=FG, activeforeground=INK,
+                     relief="flat", borderwidth=0, cursor="hand2", pady=9, padx=16, font=(UI, 11, "bold"))
+
+
 class WelcomeDialog:
     def __init__(self, app: App):
         self.app = app
@@ -959,9 +1030,19 @@ class WelcomeDialog:
         top.transient(app.root)
         tk.Label(top, text="기록을 어디에 저장할까요?", bg=BG, fg=FG, font=(UI, 13, "bold"), anchor="w").pack(fill="x")
         tk.Label(top, text="나중에 설정에서 바꿀 수 있어요. 표 양식은 둘 다 같아요.", bg=BG, fg=MUTED, font=(UI, 9), anchor="w").pack(fill="x", pady=(2, 6))
-        big_button(top, "내 PC에 엑셀 파일로 저장", "구글 계정 없이 바로 시작해요. 파일을 둘 위치만 정하면 돼요.", self.use_file)
-        big_button(top, "내 구글시트에 연결", "내 계정의 새 시트에 저장해요. 처음 한 번 5분 정도 설정이 필요하고, 폰에서도 볼 수 있어요.", self.use_sheet)
+        if google_auth.available():
+            primary_button(top, "구글시트 연결", self.use_google).pack(fill="x", pady=(8, 0))
+            tk.Label(top, text="구글 계정을 고르고 허용하면 끝이에요. 내 드라이브에 기록용 시트를 만들고, 폰에서도 볼 수 있어요. "
+                     "앱은 자기가 만든 시트만 볼 수 있어요.", bg=BG, fg=MUTED, font=(UI, 9), justify="left", anchor="w", wraplength=400).pack(fill="x", pady=(4, 6))
+            big_button(top, "내 PC에 엑셀 파일로 저장", "구글 계정 없이 바로 시작해요. 파일을 둘 위치만 정하면 돼요.", self.use_file)
+        else:
+            big_button(top, "내 PC에 엑셀 파일로 저장", "구글 계정 없이 바로 시작해요. 파일을 둘 위치만 정하면 돼요.", self.use_file)
+            big_button(top, "내 구글시트에 연결", "내 계정의 새 시트에 저장해요. 처음 한 번 5분 정도 설정이 필요하고, 폰에서도 볼 수 있어요.", self.use_sheet)
         top.grab_set()
+
+    def use_google(self):
+        self.top.destroy()
+        ConnectDialog(self.app, self.app.root, on_close=lambda done: None if done or self.app.config.target else self.app.open_welcome())
 
     def use_file(self):
         path = choose_file(self.top)
@@ -989,6 +1070,95 @@ class WelcomeDialog:
         self.top.destroy()
         self.app.settings = SettingsDialog(self.app)
         self.app.settings.guide()
+
+
+class ConnectDialog:
+    """Sign-in in the browser, then the sheet is found or made. Nothing changes until all of it has worked."""
+
+    def __init__(self, app: App, parent, hint: str = "", on_close=lambda done: None):
+        self.app, self.parent, self.on_close = app, parent, on_close
+        self.link = gsheets.Connection(app.config.google_sheet, hint)
+        self.url, self.done = "", False
+        top = self.top = tk.Toplevel(parent)
+        top.title("구글시트 연결")
+        top.configure(bg=BG, padx=22, pady=18)
+        top.resizable(False, False)
+        top.transient(parent)
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        self.v_title, self.v_text = tk.StringVar(), tk.StringVar()
+        tk.Label(top, textvariable=self.v_title, bg=BG, fg=FG, font=(UI, 13, "bold"), anchor="w").pack(fill="x")
+        tk.Label(top, textvariable=self.v_text, bg=BG, fg=MUTED, font=(UI, 10), justify="left", anchor="w", wraplength=400,
+                 width=52).pack(fill="x", pady=(6, 12))
+        self.main = primary_button(top, "", None)
+        self.main.pack(fill="x")
+        self.side = tk.Button(top, text="취소", command=self.close, bg=CARD, fg=FG, activebackground=LINE, activeforeground=FG,
+                              relief="flat", borderwidth=0, cursor="hand2", pady=7, font=(UI, 10))
+        self.side.pack(fill="x", pady=(8, 0))
+        top.grab_set()
+        self.start()
+
+    def _say(self, title, text, button="", cmd=None, side="취소"):
+        self.v_title.set(title)
+        self.v_text.set(text)
+        self.side.configure(text=side)
+        if button:
+            self.main.configure(text=button, command=cmd)
+            self.main.pack(fill="x", before=self.side)
+        else:
+            self.main.pack_forget()
+
+    def start(self):
+        if self.link.grant is None:
+            self._say("브라우저에서 구글 계정을 골라 주세요", "[계속] 또는 [허용]을 누르면 나머지는 앱이 알아서 해요.",
+                      "브라우저 다시 열기", lambda: self.url and webbrowser.open(self.url))
+        else:
+            self._say("구글시트를 준비하는 중…", "")
+        link = self.link
+
+        def on_url(url):
+            self.url = url
+
+        def on_step(text):
+            self.app.later(lambda: self._alive() and self._say(text, "잠시만 기다려 주세요."))
+
+        def work():
+            try:
+                res, err = link.run(on_url, on_step), ""
+            except google_auth.Cancelled:
+                return
+            except SheetError as e:
+                res, err = None, str(e)
+            except Exception as e:  # noqa: BLE001 - the window must not wait for ever
+                log.error("google connection failed: %s", type(e).__name__)
+                res, err = None, "연결하지 못했어요. 다시 시도해 주세요"
+            self.app.later(lambda: self._finished(res, err))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _alive(self) -> bool:
+        return not self.link.cancel.is_set() and bool(self.top.winfo_exists())
+
+    def _finished(self, res, err):
+        if not self._alive():
+            if res:  # closed in the very last moment
+                self.app._tidy_sign_ins()
+            return
+        if res:
+            err = self.app.use_google(res["id"], self.top)
+        if err:
+            self._say("연결하지 못했어요", err, "다시 시도", self.start, side="닫기")
+            return
+        self.done = True
+        text = "내 드라이브에 '" + gsheets.NAME + "' 시트를 만들었어요." if res["created"] else "전에 만든 기록 시트에 다시 연결했어요. 저장된 기록은 그대로예요."
+        self._say("연결했어요", text + " 이제 새 기록이 자동으로 저장돼요.", "내 구글시트 열기", self.app.open_sheet, side="닫기")
+        self.app.add_log(("구글시트를 연결했어요", "good"))
+
+    def close(self):
+        self.link.cancel.set()
+        self.top.destroy()
+        if self.parent.winfo_exists() and self.parent is not self.app.root:
+            self.parent.grab_set()
+        self.on_close(self.done)
 
 
 class SheetGuide:
@@ -1087,15 +1257,25 @@ class SettingsDialog:
         top.transient(app.root)
         font = ("Malgun Gothic", 10)
 
-        self.v_mode = tk.StringVar(value=app.config.mode if app.config.mode == "file" else "sheet")
+        easy = google_auth.available() or app.config.is_google
+        mode = app.config.mode if app.config.mode in ("file", "google") else "sheet"
+        if easy and not app.config.target and not app.config.url:
+            mode = "google"  # nothing set up yet: offer the easy way
+        self.v_mode = tk.StringVar(value=mode)
         modes = tk.Frame(top, bg=BG)
         modes.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-        for text, value in (("내 구글시트에 저장", "sheet"), ("내 PC에 엑셀 파일로 저장", "file")):
+        choices = [("내 구글시트에 저장", "sheet"), ("내 PC에 엑셀 파일로 저장", "file")]
+        if easy:
+            choices = [("구글시트", "google"), ("내 PC에 엑셀 파일", "file"), ("구글시트 직접 설정 (Apps Script)", "sheet")]
+        for text, value in choices:
             tk.Radiobutton(modes, text=text, value=value, variable=self.v_mode, command=self._show_mode, bg=BG, fg=FG,
                            selectcolor=CARD, activebackground=BG, activeforeground=FG, font=font).pack(side="left", padx=(0, 16))
 
         def label(box, t):
             tk.Label(box, text=t, bg=BG, fg=FG, font=font, anchor="w").pack(fill="x", pady=4)
+
+        self.google_box = tk.Frame(top, bg=BG)
+        self._fill_google()
 
         box = self.sheet_box = tk.Frame(top, bg=BG)
         label(box, "구글시트 웹 앱 주소")
@@ -1139,12 +1319,7 @@ class SettingsDialog:
         self.msg.grid(row=8, column=0, columnspan=2, sticky="we", pady=(10, 4))
 
         self.old_laps = None
-        n = app.waiting_elsewhere(app.config.target)
-        if n and app.config.target:
-            box = self.old_laps = tk.Frame(top, bg=BG)
-            box.grid(row=9, column=0, columnspan=2, sticky="w", pady=(4, 0))
-            tk.Label(box, text=f"이전 저장 위치로 보낼 기록 {n}개가 남아 있어요", bg=BG, fg=AMBER, font=font).pack(side="left")
-            ttk.Button(box, text="지금 저장 위치로 옮기기", command=self.move_old_laps).pack(side="left", padx=8)
+        self.old_laps_row()
 
         btns = tk.Frame(top, bg=BG)
         btns.grid(row=10, column=0, columnspan=2, sticky="e", pady=(6, 0))
@@ -1154,9 +1329,61 @@ class SettingsDialog:
         top.grab_set()
 
     def _show_mode(self):
-        file = self.v_mode.get() == "file"
-        (self.sheet_box if file else self.file_box).grid_remove()
-        (self.file_box if file else self.sheet_box).grid(row=1, column=0, columnspan=2, sticky="we")
+        for mode, box in (("google", self.google_box), ("sheet", self.sheet_box), ("file", self.file_box)):
+            if self.v_mode.get() == mode:
+                box.grid(row=1, column=0, columnspan=2, sticky="we")
+            else:
+                box.grid_remove()
+
+    def _fill_google(self):
+        """What the easy connection shows: a button, or the connected account and what can be done with it."""
+        box, sheet = self.google_box, self.app.config.google_sheet
+        for w in box.winfo_children():
+            w.destroy()
+        if not sheet:
+            tk.Label(box, text="구글 계정을 고르고 허용하면 내 드라이브에 기록용 시트를 만들어 연결해요.\n앱은 자기가 만든 시트만 볼 수 있어요.",
+                     bg=BG, fg=MUTED, font=(UI, 9), justify="left", anchor="w").pack(fill="x", pady=4)
+            primary_button(box, "구글시트 연결", self.connect).pack(fill="x", pady=(2, 4))
+            return
+        who = google_auth.email(sheet)
+        text, color = (f"연결된 계정: {who}", FG) if who else ("구글 연결이 끊어졌어요. [다시 연결]을 눌러 주세요", AMBER)
+        tk.Label(box, text=text, bg=BG, fg=color, font=("Malgun Gothic", 10), anchor="w").pack(fill="x", pady=4)
+        row = tk.Frame(box, bg=BG)
+        row.pack(fill="x", pady=(2, 4))
+        for name, cmd in (("내 구글시트 열기", lambda: webbrowser.open(gsheets.page_url(sheet))), ("다시 연결", lambda: self.connect(who)),
+                          ("다른 계정 연결", self.connect), ("연결 해제", self.disconnect)):
+            ttk.Button(row, text=name, command=cmd).pack(side="left", padx=(0, 8))
+
+    def connect(self, hint: str = ""):
+        def closed(done):
+            if self.top.winfo_exists():
+                self._fill_google()
+                self.old_laps_row()
+
+        ConnectDialog(self.app, self.top, hint, closed)
+
+    def disconnect(self):
+        n = self.app.uploader.pending()
+        text = "이 PC에서 구글시트 연결을 해제할까요?\n시트와 저장된 기록은 내 드라이브에 그대로 남아요."
+        if n:
+            text += f"\n\n아직 보내지 못한 기록 {n}개는 이 PC에 보관하고, 같은 계정을 다시 연결하면 보내요."
+        if not messagebox.askyesno("연결 해제", text, parent=self.top):
+            return
+        err = self.app.disconnect_google()
+        self._fill_google()
+        self._show_result(err or "연결을 해제했어요. 구글 쪽 권한까지 지우려면 구글 계정의 '서드 파티 앱 및 서비스'에서 이 앱을 삭제하세요.", BAD if err else MUTED)
+
+    def old_laps_row(self):
+        """Laps that wait for another place than the one in use, with a button to bring them here."""
+        if self.old_laps is not None:
+            self.old_laps.destroy()
+            self.old_laps = None
+        n = self.app.waiting_elsewhere(self.app.config.target)
+        if n and self.app.config.target:
+            box = self.old_laps = tk.Frame(self.top, bg=BG)
+            box.grid(row=9, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            tk.Label(box, text=f"이전 저장 위치로 보낼 기록 {n}개가 남아 있어요", bg=BG, fg=AMBER, font=("Malgun Gothic", 10)).pack(side="left")
+            ttk.Button(box, text="지금 저장 위치로 옮기기", command=self.move_old_laps).pack(side="left", padx=8)
 
     def guide(self):
         SheetGuide(self)
@@ -1186,6 +1413,11 @@ class SettingsDialog:
             self._show_result(problem or f"사용할 수 있어요: {path}", BAD if problem else SKY)
             return
         url, secret = self.url.get().strip(), self.secret.get().strip()
+        if self.v_mode.get() == "google":
+            if not self.app.config.google_sheet:
+                self._show_result(NOT_CONNECTED, AMBER)
+                return
+            url, secret = cfg.GSHEET + self.app.config.google_sheet, ""
         self.v_msg.set("연결하는 중…")
         self.msg.configure(fg=MUTED)
 
@@ -1193,7 +1425,9 @@ class SettingsDialog:
             try:
                 res = call(url, secret, {"action": "ping"}, timeout=90)  # the first one makes the tabs
                 ams2 = res.get("ams2")
-                text = f"연결 성공: {res.get('name')}" + (f"\n오모빌2 파일: {ams2}" if ams2 else "\n오모빌2 파일을 찾지 못했어요")
+                text = f"연결 성공: {res.get('name')}"
+                if not url.startswith(cfg.GSHEET):
+                    text += f"\n오모빌2 파일: {ams2}" if ams2 else "\n오모빌2 파일을 찾지 못했어요"
                 color = SKY
                 if old_server(res):
                     text, color = f"{text}\n{OLD_SERVER}", AMBER
@@ -1212,7 +1446,7 @@ class SettingsDialog:
         """Second thoughts about laps that were kept for a previous sheet."""
         now = (self.app.config.target, self.app.config.secret)
         self.app.switch_sheet(now, now, move=True)
-        self.old_laps.destroy()
+        self.old_laps_row()
 
     def save(self):
         c = self.app.config
@@ -1224,7 +1458,11 @@ class SettingsDialog:
             if problem:
                 self._show_result(problem, BAD)
                 return
-        after = (cfg.FILE + path if mode == "file" else self.url.get().strip(), self.secret.get().strip())
+        if mode == "google" and not c.google_sheet and c.target:  # keeps the place in use until the new one works
+            self._show_result(NOT_CONNECTED, AMBER)
+            return
+        target = {"file": cfg.FILE + path, "google": cfg.GSHEET + c.google_sheet if c.google_sheet else ""}.get(mode, self.url.get().strip())
+        after = (target, self.secret.get().strip())
         move = False
         waiting = self.app.waiting_elsewhere(after[0])
         if after[0] and after[0] != before[0] and waiting:
@@ -1309,6 +1547,9 @@ def selftest() -> int:
         try:  # what a new user needs: the code for their sheet, and the Excel file
             if "const SECRET = \"x\";" not in sheet_code("x"):
                 problems.append("sheet code broken")
+            if sys.platform == "win32" and google_auth.unprotect(google_auth.protect(b"x")) != b"x":
+                problems.append("token store broken")
+            log.info("easy google connection: %s", "on" if google_auth.available() else "off (no OAuth client in this build)")
             path = cfg.FILE + os.path.join(tempfile.mkdtemp(), "기록.xlsx")
             lap = {"action": "record", "game": "AMS2", "circuit": "Spa", "car": "M4", "lap": 100.5}
             if not (call(path, "", lap)["updated"] and call(path, "", dict(lap, action="best"))["best"] == 100.5):

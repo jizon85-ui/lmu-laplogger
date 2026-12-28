@@ -1,4 +1,4 @@
-"""Google Sheets (Apps Script web app) client with an offline queue. Excel files go through here too."""
+"""Google Sheets (Apps Script web app) client with an offline queue. Excel files and directly connected sheets go through here too."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 
-from .config import FILE, Config, pending_path, write_json
+from .config import FILE, GSHEET, Config, pending_path, write_json
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +35,10 @@ def call(url: str, secret: str, payload: dict, timeout: float = 30.0) -> dict:
         from . import filestore
 
         return filestore.handle(url[len(FILE):], payload)
+    if url.startswith(GSHEET):
+        from . import gsheets
+
+        return gsheets.handle(url[len(GSHEET):], payload, timeout)
     if "docs.google.com/spreadsheets" in url:
         raise SheetError("시트 주소가 아니라 Apps Script에서 배포한 '웹 앱 URL'을 넣어 주세요")
     if not url.startswith("https://"):
@@ -86,7 +90,7 @@ def is_held(res: dict) -> bool:
 class Uploader:
     """Sends records; keeps unsent ones on disk and retries.
 
-    Each queued entry is {"target": web app address or "file:" + path, "secret": its password, "held": bool, "record": payload}.
+    Each queued entry is {"target": web app address, "file:" + path or "gsheet:" + id, "secret": its password, "held": bool, "record": payload}.
     A record only ever goes to its own target. Target "" means no sheet was set up when the lap was driven.
     """
 

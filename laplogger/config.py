@@ -11,6 +11,7 @@ APP_NAME = "LMU_LapLogger"
 APP_TITLE = "랩타임 자동 기록기"
 VERSION = "3.2.0"
 FILE = "file:"  # start of a target that is an Excel file
+GSHEET = "gsheet:"  # start of a target that is a Google sheet this app made itself (its id follows)
 SERVER_VERSION = 5  # server/Code.gs ping version this app expects
 
 
@@ -69,16 +70,23 @@ class Config:
     sound_index: int = 0
     pb_sound: bool = True  # personal best (beats the sheet record)
     pb_sound_index: int = 0
-    mode: str = "sheet"  # "sheet": Google sheet at url, "file": Excel file at file_path
+    mode: str = "sheet"  # "google": sheet google_sheet, "sheet": Apps Script web app at url, "file": Excel file at file_path
     file_path: str = ""
+    google_sheet: str = ""  # id of the sheet the app made; its sign-in is kept by google_auth, never here
 
     @property
     def is_file(self) -> bool:
         return self.mode == "file"
 
     @property
+    def is_google(self) -> bool:
+        return self.mode == "google"
+
+    @property
     def target(self) -> str:
-        """Where the records go: a web app address, "file:" + path, or "" when nothing is set up yet."""
+        """Where the records go: a web app address, "file:" + path, "gsheet:" + id, or "" when nothing is set up yet."""
+        if self.is_google:
+            return GSHEET + self.google_sheet if self.google_sheet else ""
         if self.is_file:
             return FILE + self.file_path if self.file_path else ""
         return self.url

@@ -46,7 +46,7 @@ def handle(path: str, payload: dict) -> dict:
         table = reference() if payload.get("game") == "LMU" else []  # may use the internet, so before the lock
         with _LOCK:
             if action == "best":
-                return _best(path, payload, table)
+                return best_answer(_open(path), payload, table)
             if action == "record":
                 return _record(path, payload, table)
         raise SheetRejected("알 수 없는 요청")
@@ -549,8 +549,7 @@ def _resolve(wb, t: Table, p: dict) -> tuple:
 
 # ---------------------------------------------------------------- requests
 
-def _best(path: str, p: dict, table: list) -> dict:
-    wb = _open(path)
+def best_answer(wb, p: dict, table: list) -> dict:
     t = Table(wb, p.get("game"))
     game, circuit, car = _resolve(wb, t, p)
     r = t.find(circuit, car)
@@ -559,65 +558,84 @@ def _best(path: str, p: dict, table: list) -> dict:
             "grade": t.shown(r, "등급"), "time": t.shown(r, "기록일시"), "setup": t.setup(r) if r else None}
 
 
-def _record(path: str, p: dict, table: list) -> dict:
-    sec = float(p.get("lap") or 0)
-    if sec <= 0:
-        raise SheetRejected("랩타임이 없습니다")
-    wb = _open(path)
-    t = Table(wb, p.get("game"))
-    ws = t.ws
-    game, circuit, car = _resolve(wb, t, p)
-    r = t.find(circuit, car)
-    prev = t.lap(r)
-    answer = {"ok": True, "updated": False, "prev": prev, "circuit": circuit, "car": car}
-    shown = t.shown(r, "베스트랩")
-    if r and not prev and re.search(r"\d", shown):  # never write over a record we can't read
-        return {**answer, "held": True, "note": f'파일의 베스트랩 "{shown}"을 읽을 수 없어요. 1:38.500 처럼 고쳐 주세요'}
-    if prev and prev <= sec + 0.0005:
-        return {**answer, "grade": t.shown(r, "등급"), "time": t.shown(r, "기록일시"), "setup": t.setup(r)}
+class NewRecord:
+    """What to do with a lap. `answer` is final when `save` is False; otherwise `values` go into the row.
 
-    cls = _text(p.get("cls"))
-    c_cls = t.col("클래스")
-    new_car = False
-    if r:
-        row, cls = r["row"], r["cls"] or cls
+    Shared with gsheets.py: wb needs only what Table and the lookups above read.
+    """
+
+    def __init__(self, wb, p: dict, table: list, place: str):
+        self.sec = sec = float(p.get("lap") or 0)
+        if sec <= 0:
+            raise SheetRejected("랩타임이 없습니다")
+        self.table = t = Table(wb, p.get("game"))
+        self.game, self.circuit, self.car = game, circuit, car = _resolve(wb, t, p)
+        self.row = r = t.find(circuit, car)
+        self.save = False
+        prev = t.lap(r)
+        self.answer = {"ok": True, "updated": False, "prev": prev, "circuit": circuit, "car": car}
+        shown = t.shown(r, "베스트랩")
+        if r and not prev and re.search(r"\d", shown):  # never write over a record we can't read
+            self.answer.update(held=True, note=f'{place}의 베스트랩 "{shown}"을 읽을 수 없어요. 1:38.500 처럼 고쳐 주세요')
+            return
+        if prev and prev <= sec + 0.0005:
+            self.answer.update(grade=t.shown(r, "등급"), time=t.shown(r, "기록일시"), setup=t.setup(r))
+            return
+        self.save = True
+        self.cls = (r["cls"] if r else "") or _text(p.get("cls"))
+        self.new_car = not r and all(norm(x["car"]) != norm(car) for x in t.rows)
+        self.same = [x for x in t.rows if norm(x["circuit"]) == norm(circuit)]  # rows of this circuit
+        grade = ""
+        if game == "LMU":
+            grade = grade_for(sec, _ref_lap(wb, [p.get("circuit"), p.get("circuitAlt"), circuit], [p.get("cls"), self.cls], table, note=True))
+        when = p.get("time") or now_text()
+        self.answer.update(updated=True, lap=sec, newCar=self.new_car and game == "LMU", grade=grade, time=when)
+        own = {"베스트랩": fmt_lap(sec), "등급": grade, "기록일시": when, "세션": p.get("session")}
+        self.values = {}  # column -> text
+        fields, known = p.get("fields") or {}, p.get("known")
+        for c, (group, h) in enumerate(zip(t.groups, t.heads), 1):
+            if not h or h in ("서킷", "클래스", "차량"):
+                continue
+            key = f"{group}|{h}"
+            if h in own:
+                v = own[h]
+            else:
+                v = fields.get(key, fields.get(h, ""))
+                if v in ("", None) and isinstance(known, list) and key not in known and h not in known:
+                    continue  # a column of the user's own
+            self.values[c] = v
+        if r:
+            return
+        c_cls = t.col("클래스")
+        if not self.same:
+            self.values[t.col("서킷")] = circuit
+        if c_cls and (not self.same or norm(self.same[-1]["cls"]) != norm(self.cls)):
+            self.values[c_cls] = self.cls
+        self.values[t.col("차량")] = car
+
+
+def _record(path: str, p: dict, table: list) -> dict:
+    wb = _open(path)
+    new = NewRecord(wb, p, table, "파일")
+    if not new.save:
+        return new.answer
+    t = new.table
+    if new.row:
+        row = new.row["row"]
     else:
-        new_car = all(norm(x["car"]) != norm(car) for x in t.rows)
-        same = [x for x in t.rows if norm(x["circuit"]) == norm(circuit)]
-        if same:
-            row = same[-1]["row"] + 1
+        if new.same:
+            row = new.same[-1]["row"] + 1
             t.insert_after(row - 1)
         else:
             row = max([x["row"] for x in t.rows], default=2) + 1
         t.style_row(row)
-        if not same:
-            _put(ws.cell(row, t.col("서킷")), circuit)
-        if c_cls and (not same or norm(same[-1]["cls"]) != norm(cls)):
-            _put(ws.cell(row, c_cls), cls)
-        _put(ws.cell(row, t.col("차량")), car)
-
-    grade = ""
-    if game == "LMU":
-        grade = grade_for(sec, _ref_lap(wb, [p.get("circuit"), p.get("circuitAlt"), circuit], [p.get("cls"), cls], table, note=True))
-    when = p.get("time") or now_text()
-    own = {"베스트랩": fmt_lap(sec), "등급": grade, "기록일시": when, "세션": p.get("session")}
-    fields, known = p.get("fields") or {}, p.get("known")
-    for c, (group, h) in enumerate(zip(t.groups, t.heads), 1):
-        if not h or h in ("서킷", "클래스", "차량"):
-            continue
-        key = f"{group}|{h}"
-        if h in own:
-            v = own[h]
-        else:
-            v = fields.get(key, fields.get(h, ""))
-            if v in ("", None) and isinstance(known, list) and key not in known and h not in known:
-                continue  # a column of the user's own
-        _put(ws.cell(row, c), v)
+    for c, v in new.values.items():
+        _put(t.ws.cell(row, c), v)
     t.borders()
-    if game == "LMU":
+    if new.game == "LMU":
         _car_tabs(wb, Table(wb, "LMU"))
     _save(wb, path)
-    return {**answer, "updated": True, "lap": sec, "newCar": new_car and game == "LMU", "grade": grade, "time": when}
+    return new.answer
 
 
 # ---------------------------------------------------------------- one tab a car (server/차량탭.gs)
