@@ -66,7 +66,11 @@ jobs:
             if (@(Get-ChildItem $dir).Count -ne 1) { throw "files were left behind" }
             if ((Get-FileHash $exe).Hash -ne $new) { throw "the new exe is not in place" }
             if (-not (Running)) { throw "the new version is not running" }
-            if (-not (Select-String "$env:APPDATA/LMU_LapLogger/laplogger.log" -Pattern "새 버전으로 바꿨어요" -Encoding utf8)) { throw "the new version did not open" }
+            # the window needs a moment after the files are in place
+            $log = "$env:APPDATA/LMU_LapLogger/laplogger.log"
+            for ($i = 0; $i -lt 60 -and -not (Select-String $log -Pattern "새 버전으로 바꿨어요" -Encoding utf8); $i++) { Start-Sleep 1 }
+            if ($i -eq 60) { throw "the new version did not open" }
+            if (-not (Running)) { throw "the new version did not stay open" }
           } finally {
             Running | Stop-Process -Force
             Get-Content "$env:APPDATA/LMU_LapLogger/laplogger.log" -Encoding utf8
