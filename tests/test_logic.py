@@ -421,6 +421,10 @@ r = xl(fields=live)
 check(r["updated"] and r["newCar"] and r["grade"] == "D2" and r["prev"] is None, "first lap saved with its grade")
 g = grid("LMU")
 check(g[2][:8] == ["Fuji (chicane)", "GT3", "BMW M4 LMGT3", "1:41.500", "D2", "t1", "예선1", 4] and g[2][29] == 5, "every value lands in its own column")
+want = {"Bias": "49.0 : 51.0", "TC": "4", "TC Cut": "", "TC Slip": "", "ABS": ""}
+check(games.setup_values(live) == want and xl("best")["setup"] == want and xl(lap=101.6)["setup"] == want, "the best lap comes with its setup, same from a record and from the file")
+check(games.setup_values({"전자장비(차고)|TC": "5", "밸런스": "51.0:49.0", "브레이크 바이어스(앞%)": ""}) == {**want, "Bias": "51.0:49.0", "TC": "5"}, "garage values fill in for empty ones")
+check(xl("best", circuit="Spa")["setup"] is None, "no record, no setup")
 check(not xl(lap=101.6)["updated"] and xl(lap=101.6)["prev"] == 101.5, "slower lap leaves the row")
 r = xl(lap=101.0, time="t2")
 check(r["updated"] and abs(r["prev"] - 101.5) < 1e-9 and grid("LMU")[2][28] == "", "faster lap replaces the row and its old setup")
@@ -608,6 +612,24 @@ else:
     check(win.sheet_ok and win.best == {"state": "none"} and any("이전 저장 위치에 저장" in x for x in logs), "answers of the old sheet don't touch the one in use")
     win._best_loaded(B, win.best_key, {"best": 90.0}, None)
     check(win.best == {"state": "none"}, "a late circuit best from the old sheet is ignored")
+    full = {"Bias": "49.0 : 51.0", "TC": "4", "TC Cut": "3", "TC Slip": "2", "ABS": "0"}
+    win._best_changed = False
+    win._best_loaded(A, win.best_key, {"best": 100.0, "setup": full}, None)
+    check(win.best["setup"] == full, "the circuit best keeps its setup")
+    win._upload_done(lap, {"ok": True, "updated": False, "prev": 99.0, "setup": dict(full, TC="5")}, None, A)
+    check(win.best["best"] == 99.0 and win.best["setup"]["TC"] == "5", "a faster record in the sheet brings its own setup")
+    fast = dict(lap, lap=98.0, fields={"주행 중(휠 조작)|TC": "7", "브레이크 바이어스(앞%)": "50"})
+    win._upload_done(fast, dict(SAVED, prev=99.0), None, A)
+    check(win.best["setup"]["TC"] == "7" and win.best["setup"]["Bias"] == "50.0 : 50.0", "a new record shows the setup it was driven with")
+    win._best_loaded(A, win.best_key, {"best": 98.0}, None)
+    check(win.best["setup"]["TC"] == "7", "an older sheet code without setups doesn't wipe it")
+    card = ui.BestCard(root, "Arial")
+    shown = lambda: [tuple(card.itemcget(x, "text") for x in pair) for pair in card.setup]  # noqa: E731
+    card.show_setup(games.setup_labels("LMU"), full)
+    check(shown() == list(full.items()), "the card lists Bias, TC, TC Cut, TC Slip, ABS")
+    card.show_setup(games.setup_labels("AMS2"), {"Bias": "56.0 : 44.0", "ABS": "1"})
+    check(shown() == [("Bias", "56.0 : 44.0"), ("TC", "-"), ("ABS", "1"), ("", ""), ("", "")], "AMS2 only the three it has")
+    card.destroy()
     win.uploader.close()
 
     # file mode, and a new user's first choice

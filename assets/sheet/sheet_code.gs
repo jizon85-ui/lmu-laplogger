@@ -16,7 +16,7 @@
  * 배포: 저장 → [배포] → [배포 관리] → 연필 → 버전 '새 버전' → [배포]  (웹 앱 / 실행: 나 / 액세스: 모든 사용자)
  */
 const SECRET = '__SECRET__';
-const VERSION = 4;  // 앱(config.py 의 SERVER_VERSION)이 옛 코드인지 알아보는 번호
+const VERSION = 5;  // 앱(config.py 의 SERVER_VERSION)이 옛 코드인지 알아보는 번호
 // 오모빌2 기록을 따로 두는 파일. 비우면 이 시트의 '오모빌2' 탭에 저장 (다른 사람에게 주는 코드는 비워서 만듦)
 const AMS2_FILE_ID = '';
 const ALIAS_SHEET = '이름 바꾸기';
@@ -489,6 +489,20 @@ function resolve_(p, rows) {
 
 /* ---------- 요청 ---------- */
 
+/** 앱 창의 서킷 베스트 아래에 보여 줄 세팅값. 주행 중 값이 비어 있으면 차고 값을 씀 (games.py 의 setup_values 와 같은 규칙) */
+function setup_(L, r) {
+  function text(name, nth) {
+    let n = 0;
+    for (let c = 0; c < L.heads.length; c++) if (L.heads[c] === name && ++n === nth) return String(r.disp[c]).trim();
+    return '';
+  }
+  let bias = text('브레이크 바이어스(앞%)', 1);
+  if (bias && !isNaN(Number(bias))) bias = Number(bias).toFixed(1) + ' : ' + (100 - Number(bias)).toFixed(1);
+  const out = { Bias: bias || text('밸런스', 1) };
+  ['TC', 'TC Cut', 'TC Slip', 'ABS'].forEach(function (h) { out[h] = text(h, 1) || text(h, 2); });
+  return out;
+}
+
 function best_(p) {
   const sh = targetSheet_(p.game);
   const L = layout_(sh);
@@ -508,7 +522,7 @@ function best_(p) {
   }
   return {
     ok: true, circuit: k.circuit, car: k.car, cls: r ? r.cls : '', best: best, ref: ref,
-    grade: r && cG >= 0 ? r.disp[cG] : '', time: r && cT >= 0 ? r.disp[cT] : ''
+    grade: r && cG >= 0 ? r.disp[cG] : '', time: r && cT >= 0 ? r.disp[cT] : '', setup: r ? setup_(L, r) : null
   };
 }
 
@@ -532,7 +546,7 @@ function record_(p) {
     const cG0 = L.col('등급'), cT0 = L.col('기록일시');
     return {
       ok: true, updated: false, prev: prev, circuit: k.circuit, car: k.car,
-      grade: cG0 >= 0 ? r.disp[cG0] : '', time: cT0 >= 0 ? r.disp[cT0] : ''
+      grade: cG0 >= 0 ? r.disp[cG0] : '', time: cT0 >= 0 ? r.disp[cT0] : '', setup: setup_(L, r)
     };
   }
 
