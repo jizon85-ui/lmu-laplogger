@@ -13,6 +13,7 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: utf-8
+      DATA_DIR: ${{ github.event_name == 'pull_request' && 'LMU_LapLogger_Test' || 'LMU_LapLogger' }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -21,10 +22,18 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m compileall -q laplogger
       - run: python tests/test_logic.py
+      - run: python tests/test_google.py
       - run: node tests/test_server.js
       - name: Stamp build number
         shell: bash
-        run: echo 'BUILD = "${{ github.run_number }}"' > laplogger/build_info.py
+        run: |
+          echo 'BUILD = "${{ github.run_number }}"' > laplogger/build_info.py
+          echo 'TEST = ${{ github.event_name == 'pull_request' && 'True' || 'False' }}' >> laplogger/build_info.py
+      - name: Add the Google OAuth client
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: python tools/stamp_google_client.py
       - run: pyinstaller --noconfirm --onefile --windowed --name LapLogger --icon assets/icon.ico --add-data "laplogger/vendor/LICENSE-pyLMUSharedMemory.txt;." --add-data "assets/sounds;sounds" --add-data "assets/fonts;fonts" --add-data "assets/sheet;sheet" run.py
       - name: Start the finished exe once
         shell: pwsh
@@ -33,7 +42,7 @@ jobs:
           $p = Start-Process dist/LapLogger.exe -ArgumentList "--selftest" -PassThru
           $null = $p.Handle
           if (-not $p.WaitForExit(90000)) { $p.Kill(); Write-Output "timed out"; $code = 1 } else { $code = $p.ExitCode }
-          Get-Content "$env:APPDATA/LMU_LapLogger/laplogger.log" -Encoding utf8
+          Get-Content "$env:APPDATA/$env:DATA_DIR/laplogger.log" -Encoding utf8
           exit $code
       - name: Let the finished exe update itself
         shell: pwsh
@@ -67,13 +76,13 @@ jobs:
             if ((Get-FileHash $exe).Hash -ne $new) { throw "the new exe is not in place" }
             if (-not (Running)) { throw "the new version is not running" }
             # the window needs a moment after the files are in place
-            $log = "$env:APPDATA/LMU_LapLogger/laplogger.log"
+            $log = "$env:APPDATA/$env:DATA_DIR/laplogger.log"
             for ($i = 0; $i -lt 60 -and -not (Select-String $log -Pattern "새 버전으로 바꿨어요" -Encoding utf8); $i++) { Start-Sleep 1 }
             if ($i -eq 60) { throw "the new version did not open" }
             if (-not (Running)) { throw "the new version did not stay open" }
           } finally {
             Running | Stop-Process -Force
-            Get-Content "$env:APPDATA/LMU_LapLogger/laplogger.log" -Encoding utf8
+            Get-Content "$env:APPDATA/$env:DATA_DIR/laplogger.log" -Encoding utf8
           }
       - uses: actions/upload-artifact@v4
         with:
