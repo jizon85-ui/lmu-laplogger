@@ -16,7 +16,7 @@ import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
 from . import config as cfg
-from . import sound
+from . import sound, update
 from .build_info import BUILD
 from .games import GameWatcher, fmt_delta, fmt_lap, grade_for, now_text, setup_labels, setup_values
 from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, asset_dir, card_image, load_fonts, num_family
@@ -188,6 +188,8 @@ class App:
         self._old_server_told = False
         self._last_error = ""
         self.settings = None
+        self.release = None  # newer version on GitHub
+        self.updating = False
 
         load_fonts()
         self.root = tk.Tk()
@@ -209,6 +211,8 @@ class App:
 
         threading.Thread(target=self._game_loop, daemon=True).start()
         self._start_tray()
+        if update.supported():
+            threading.Thread(target=self._update_loop, daemon=True).start()
         self._check_sheet()
         self.root.after(self.TICK, self._tick)
         if start_hidden and self.config.target:
@@ -233,7 +237,16 @@ class App:
         self.v_sheet = tk.StringVar(value="")
         self.l_sheet = tk.Label(head, textvariable=self.v_sheet, bg=BG, fg=MUTED, font=(UI, 9))
         self.l_sheet.pack(side="right")
-        tk.Frame(root, bg=LINE, height=1).pack(fill="x")
+        self.head_line = tk.Frame(root, bg=LINE, height=1)
+        self.head_line.pack(fill="x")
+
+        # shown only while there is a newer version
+        self.update_bar = tk.Frame(root, bg=CARD, padx=pad, pady=8)
+        self.v_update = tk.StringVar(value="")
+        tk.Label(self.update_bar, textvariable=self.v_update, bg=CARD, fg=FG, font=(UI, 10), anchor="w").pack(side="left")
+        self.update_button = self._button(self.update_bar, "업데이트", self.start_update, primary=True)
+        self.update_button.configure(pady=3)
+        self.update_button.pack(side="right")
 
         title = tk.Frame(root, bg=BG, padx=pad)
         title.pack(fill="x", pady=(16, 0))
@@ -359,6 +372,83 @@ class App:
             self.add_log((f"{'파일 저장' if self.config.is_file else '구글시트 연결'} 문제: {err}", "bad"))
         self._last_error = err or ""
         self._refresh_sheet_label()
+
+    # ------------------------------------------------------------ new version
+    UPDATE_EVERY = 3 * 3600.0
+    UPDATE_RETRY = 600.0  # after a check without an answer, e.g. no internet yet right after Windows starts
+
+    def _update_loop(self):
+        time.sleep(3)
+        while self.running:
+            wait = self.UPDATE_EVERY
+            try:
+                found = update.check()
+                if found:
+                    self.later(lambda r=found: self._update_found(r))
+            except Exception as e:  # noqa: BLE001 - never bother the user with a failed check
+                log.warning("update check failed: %s", e)
+                wait = self.UPDATE_RETRY
+            time.sleep(wait)
+
+    def _update_found(self, release):
+        if self.updating or (self.release and self.release.build >= release.build):
+            return
+        self.release = release
+        self._show_update(f"새 버전이 나왔어요 (build {release.build})", "업데이트", self.start_update)
+        self.add_log((f"새 버전이 나왔어요: build {release.build}", "muted"))
+        self._tell_update(release)
+
+    def _tell_update(self, release):
+        """Tray message, held back while the user is on a circuit."""
+        if self.release is not release or self.updating:
+            return
+        if self.status is not None and self.status.connected and self.status.circuit:
+            self.root.after(30_000, lambda: self._tell_update(release))
+            return
+        self.notify("새 버전이 나왔어요", "창을 열고 [업데이트]를 누르면 바로 바뀌어요. 설정과 기록은 그대로예요.")
+
+    def _show_update(self, text, button="", cmd=None):
+        """The bar under the title. Without a button text the button can't be pressed."""
+        self.v_update.set(text)
+        if button:
+            self.update_button.configure(text=button, command=cmd, state="normal")
+        else:
+            self.update_button.configure(state="disabled")
+        self.update_bar.pack(fill="x", after=self.head_line)
+
+    def start_update(self, downloaded: bool = False):
+        """Download the new exe, start it and quit so it can take this one's place. downloaded: the file is already there (selftest)."""
+        if self.updating:
+            return
+        self.updating = True
+        release, hidden = self.release, self.root.state() == "withdrawn"
+        self._show_update("새 버전을 받는 중…")
+
+        def progress(percent):
+            self.later(lambda: self._show_update(f"새 버전을 받는 중… {percent}%"))
+
+        def work():
+            try:
+                if not downloaded:
+                    update.download(release, progress)
+                self.later(lambda: self._show_update("새 버전으로 바꾸는 중… 곧 다시 켜져요"))
+                update.install(hidden)
+            except Exception as e:  # noqa: BLE001 - the app goes on with the version it has
+                log.exception("update failed")
+                error = e if isinstance(e, update.UpdateError) else update.UpdateError("업데이트하지 못했어요", manual=True)
+                self.later(lambda: self._update_failed(error))
+                return
+            self.later(self.quit)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_failed(self, error):
+        self.updating = False
+        self.add_log((f"업데이트 실패: {error}", "bad"))
+        if error.manual:
+            self._show_update("자동으로 바꾸지 못했어요", "직접 받기", lambda: webbrowser.open(update.PAGE))
+        else:
+            self._show_update("새 버전을 받지 못했어요", "다시 시도", self.start_update)
 
     # ------------------------------------------------------------ loops
     def _game_loop(self):
@@ -1168,14 +1258,36 @@ class SettingsDialog:
         self.top.destroy()
 
 
-def single_instance() -> bool:
+def single_instance(wait: float = 0.0) -> bool:
+    """Become the one running copy. wait: seconds to let another copy finish closing first."""
     if sys.platform != "win32":
         return True
     import ctypes
+    from ctypes import wintypes
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateMutexW(None, False, "Global\\LMU_LapLogger_v3")
-    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    end = time.monotonic() + wait
+    while True:
+        handle = k32.CreateMutexW(None, False, "Global\\LMU_LapLogger_v3")
+        if ctypes.get_last_error() != 183:  # ERROR_ALREADY_EXISTS
+            return True
+        k32.CloseHandle(handle)  # or our own handle would keep it alive
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.2)
+
+
+def selftest_update() -> int:
+    """Install the LapLogger.new.exe lying next to this exe (release workflow, on the finished exe)."""
+    single_instance()  # the new copy has to wait for this one, like in real use
+    app = App(start_hidden=False)
+    result = []
+    failed, app._update_failed = app._update_failed, lambda e: (failed(e), result.append(1), app.root.after(500, app.quit))
+    app.root.after(1000, lambda: app.start_update(downloaded=True))
+    app.run()
+    return 1 if result else 0
 
 
 def selftest() -> int:
@@ -1223,11 +1335,27 @@ def main():
     )
     if "--selftest" in sys.argv:
         sys.exit(selftest())
+    if "--selftest-update" in sys.argv:
+        sys.exit(selftest_update())
     log.info("start build %s", BUILD)
-    if not single_instance():
+    if "--install" in sys.argv[:-1]:  # the freshly downloaded exe, started by the old version
+        update.report_ready()  # the old version closes now
+        if single_instance(wait=60.0):
+            update.take_over(sys.argv[sys.argv.index("--install") + 1], "--tray" in sys.argv)
+        return
+    updated, failed = "--updated" in sys.argv, "--update-failed" in sys.argv
+    if not single_instance(wait=60.0 if updated or failed else 0.0):
         root = tk.Tk()
         root.withdraw()
         messagebox.showinfo(cfg.APP_TITLE, "이미 실행 중이에요. 트레이 아이콘을 확인하세요.")
         return
     config = cfg.Config.load()
-    App(start_hidden="--tray" in sys.argv or config.start_hidden).run()
+    if update.supported():
+        threading.Thread(target=update.cleanup, daemon=True).start()
+    # after an update the window comes back the way it was, whatever the start setting says
+    app = App(start_hidden="--tray" in sys.argv or (config.start_hidden and not (updated or failed)))
+    if updated:
+        app.add_log((f"새 버전으로 바꿨어요 (build {BUILD})", "good"))
+    if failed:
+        app._update_failed(update.UpdateError("앱 파일을 바꿀 수 없어요", manual=True))
+    app.run()
