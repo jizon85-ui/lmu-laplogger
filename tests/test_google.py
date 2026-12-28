@@ -54,7 +54,12 @@ gsheets.reference = filestore.reference
 ME, OTHER = "me@example.com", "other@example.com"
 
 
+def page_has(text):  # the browser may show its page a moment after the app has the answer
+    return wait(lambda: text in g.page)
+
+
 def as_user(account, **kw):
+    g.page = ""
     google_auth.webbrowser.open = g.browser(account, **kw)
 
 
@@ -72,7 +77,7 @@ check(r["created"] and list(g.files) == [S1] and steps, "one sign-in makes and c
 q = g.asked
 check(q["scope"] == "https://www.googleapis.com/auth/drive.file", "only access to the app's own files is asked for")
 check(q["redirect_uri"].startswith("http://127.0.0.1:") and len(q["code_challenge"]) == 43 and len(q["state"]) > 30 and "client_secret" not in q, "PKCE, state and a loopback address")
-check("승인을 받았어요" in g.page, "the browser says to go back; other visits don't end the sign-in")
+check(page_has("승인을 받았어요"), "the browser says to go back; other visits don't end the sign-in")
 check(google_auth.email(S1) == ME and gsheets.page_url(S1).endswith("?authuser=me%40example.com"), "the account is remembered")
 
 tabs = {t.props["title"]: t for t in g.files[S1]["tabs"]}
@@ -268,14 +273,14 @@ S2 = r["id"]
 # --- refusals
 known = len(g.files)
 as_user(ME, error="access_denied")
-check("허용하지 않아" in str(error_of(gsheets.Connection().run)) and "연결하지 않았어요" in g.page, "the user says no")
+check("허용하지 않아" in str(error_of(gsheets.Connection().run)) and page_has("연결하지 않았어요"), "the user says no")
 as_user(ME)
 g.scope = "openid"
 check("드라이브 권한" in str(error_of(gsheets.Connection().run)), "signed in without the permission")
 g.scope = google_auth.SCOPE
 google_auth.SIGN_IN_SECONDS = 0.6
 as_user(ME, state="forged")
-check("시간이 지나서" in str(error_of(gsheets.Connection().run)) and g.page == "404", "an answer with a wrong state is ignored")
+check("시간이 지나서" in str(error_of(gsheets.Connection().run)) and page_has("404"), "an answer with a wrong state is ignored")
 google_auth.SIGN_IN_SECONDS = 300
 google_auth.webbrowser.open = lambda url: True
 c = gsheets.Connection()
