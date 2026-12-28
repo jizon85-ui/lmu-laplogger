@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 from datetime import time as clock
 
 from .config import SERVER_VERSION, ref_path, write_json
-from .games import fmt_lap, grade_for, now_text
+from .games import fmt_lap, grade_for, now_text, setup_values
 from .sheet_format import (ALIAS_HEAD, ALIAS_TAB, AMS2_GROUPS, AMS2_TAB, BASE, LMU_GROUPS, LMU_TAB, TRACK_HEAD, TRACK_NOTES,
                            TRACK_TAB, TRACKS, WIDTHS)
 from .sheets import SheetError, SheetRejected
@@ -495,6 +495,15 @@ class Table:
         c = self.col(name)
         return _text(self.ws.cell(row["row"], c).value) if row and c else ""
 
+    def setup(self, row) -> dict:
+        """The main setup values of a record, as the window shows them."""
+        fields = {}
+        for c, (group, h) in enumerate(zip(self.groups, self.heads), 1):
+            if h:
+                fields[f"{group}|{h}"] = value = _text(self.ws.cell(row["row"], c).value)
+                fields.setdefault(h, value)
+        return setup_values(fields)
+
     def lap(self, row):
         return to_sec(self.ws.cell(row["row"], self.col("베스트랩")).value) if row else None
 
@@ -547,7 +556,7 @@ def _best(path: str, p: dict, table: list) -> dict:
     r = t.find(circuit, car)
     ref = _ref_lap(wb, [p.get("circuit"), p.get("circuitAlt"), circuit], [p.get("cls"), r and r["cls"]], table) if game == "LMU" else None
     return {"ok": True, "circuit": circuit, "car": car, "cls": r["cls"] if r else "", "best": t.lap(r), "ref": ref,
-            "grade": t.shown(r, "등급"), "time": t.shown(r, "기록일시")}
+            "grade": t.shown(r, "등급"), "time": t.shown(r, "기록일시"), "setup": t.setup(r) if r else None}
 
 
 def _record(path: str, p: dict, table: list) -> dict:
@@ -565,7 +574,7 @@ def _record(path: str, p: dict, table: list) -> dict:
     if r and not prev and re.search(r"\d", shown):  # never write over a record we can't read
         return {**answer, "held": True, "note": f'파일의 베스트랩 "{shown}"을 읽을 수 없어요. 1:38.500 처럼 고쳐 주세요'}
     if prev and prev <= sec + 0.0005:
-        return {**answer, "grade": t.shown(r, "등급"), "time": t.shown(r, "기록일시")}
+        return {**answer, "grade": t.shown(r, "등급"), "time": t.shown(r, "기록일시"), "setup": t.setup(r)}
 
     cls = _text(p.get("cls"))
     c_cls = t.col("클래스")

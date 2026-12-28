@@ -421,6 +421,35 @@ LMU_COLUMNS = [
 ]
 
 
+# what the window shows under the circuit best: (label, column, column of the garage setup used when that one is empty)
+SETUP_ITEMS = [
+    ("Bias", "브레이크 바이어스(앞%)", "밸런스"),
+    ("TC", f"{G_LIVE}|TC", f"{G_ELEC}|TC"),
+    ("TC Cut", f"{G_LIVE}|TC Cut", f"{G_ELEC}|TC Cut"),
+    ("TC Slip", f"{G_LIVE}|TC Slip", f"{G_ELEC}|TC Slip"),
+    ("ABS", f"{G_LIVE}|ABS", f"{G_ELEC}|ABS"),
+]
+
+
+def setup_labels(game: str) -> list[str]:
+    """AMS2 has no TC Cut / TC Slip."""
+    return ["Bias", "TC", "ABS"] if game == "AMS2" else [label for label, _, _ in SETUP_ITEMS]
+
+
+def setup_values(fields: dict) -> dict:
+    """{label: text} from a record's fields. server/Code.gs setup_ does the same with a row of the sheet."""
+    out = {}
+    for label, column, garage in SETUP_ITEMS:
+        value = str(fields.get(column) or fields.get(column.split("|")[-1]) or "").strip()
+        if value and label == "Bias":
+            try:
+                value = f"{float(value):.1f} : {100 - float(value):.1f}"
+            except ValueError:
+                pass
+        out[label] = value or str(fields.get(garage) or "").strip()
+    return out
+
+
 def known_columns(game: str) -> list[str]:
     """Every sheet column the app fills. The sheet leaves other columns (e.g. your own notes) alone."""
     return AMS2_COLUMNS if game == "AMS2" else LMU_COLUMNS

@@ -11,7 +11,7 @@ APP_NAME = "LMU_LapLogger"
 APP_TITLE = "랩타임 자동 기록기"
 VERSION = "3.2.0"
 FILE = "file:"  # start of a target that is an Excel file
-SERVER_VERSION = 4  # server/Code.gs ping version this app expects
+SERVER_VERSION = 5  # server/Code.gs ping version this app expects
 
 
 def write_json(path: str, data, indent: int = 1):

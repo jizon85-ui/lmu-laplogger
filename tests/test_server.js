@@ -67,7 +67,7 @@ const row = (circuit, car, lap, extra) => Object.assign([circuit, 'LMGT3', car, 
 
 // --- password
 let s = server({ secret: 'pw', props: {} });
-check(s.post({ action: 'ping' }).version === 4 && s.props.SECRET === 'pw', 'password in the code is remembered');
+check(s.post({ action: 'ping' }).version === 5 && s.props.SECRET === 'pw', 'password in the code is remembered');
 check(server().post({ action: 'ping' }).ok, 'pasted code without a password uses the remembered one');
 check(!server({ props: {} }).post({ action: 'ping', secret: '__SECRET__' }).ok, 'unset password refuses everyone');
 check(!server().post({ action: 'ping', secret: 'no' }).ok, 'wrong password refused');
@@ -94,6 +94,19 @@ check(s.post(rec({ circuit: 'Sebring International Raceway' })).updated, 'new ci
 s = server({ lmu: [row('Fuji Speedway', 'BMW M4', '1:42.000'), row('Spa', 'BMW M4', '2:20.000')] });
 r = s.post(rec({ car: 'Ferrari 296 LMGT3' }));
 check(r.newCar && s.tabs.LMU.g[3][2] === 'Ferrari 296 LMGT3' && s.tabs.LMU.g[4][0] === 'Spa', 'new car goes under its circuit');
+
+// --- setup values for the app window
+{
+  const heads = ['서킷', '클래스', '차량', '베스트랩', '등급', '기록일시', '세션', 'TC', 'TC Slip', 'TC Cut', 'ABS', '브레이크 바이어스(앞%)', '밸런스', 'TC', 'TC Cut', 'TC Slip', 'ABS'];
+  const line = (...v) => ['Spa', 'LMGT3', 'BMW M4', '2:20.000', '', '', ''].concat(v);
+  const ask = (l, p) => { const x = server(); x.tabs.LMU = new Sheet([heads.map(() => ''), heads, l]); return x.post(Object.assign({ action: 'best', game: 'LMU', circuit: 'Spa', car: 'BMW M4', cls: 'GT3' }, p)); };
+  const live = line('4', '2', '3', '0', '49', '51.0:49.0', '9', '9', '9', '9');
+  const want = JSON.stringify({ Bias: '49.0 : 51.0', TC: '4', 'TC Cut': '3', 'TC Slip': '2', ABS: '0' });
+  check(JSON.stringify(ask(live).setup) === want, 'the best lap comes with its setup');
+  check(JSON.stringify(ask(live, { action: 'record', lap: 150 }).setup) === want, 'also when a slower lap is refused');
+  check(JSON.stringify(ask(line('', '', '', '', '', '51.0:49.0', '5', '6', '7', '8')).setup) === JSON.stringify({ Bias: '51.0:49.0', TC: '5', 'TC Cut': '6', 'TC Slip': '7', ABS: '8' }), 'garage values fill in for empty ones');
+  check(ask(live, { car: 'Ferrari 296 LMGT3' }).setup === null, 'no record, no setup');
+}
 
 // --- names that must stay apart
 const split = (game, field, have, came) => {

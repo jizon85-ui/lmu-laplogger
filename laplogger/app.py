@@ -18,7 +18,7 @@ from tkinter import filedialog, messagebox, ttk
 from . import config as cfg
 from . import sound
 from .build_info import BUILD
-from .games import GameWatcher, fmt_delta, fmt_lap, grade_for, now_text
+from .games import GameWatcher, fmt_delta, fmt_lap, grade_for, now_text, setup_labels, setup_values
 from .theme import AMBER, BAD, BG, CARD, FAINT, FG, INK, LINE, MUTED, SKY, UI, asset_dir, card_image, load_fonts, num_family
 from .sheets import SheetError, Uploader, already_saved, call, is_held, same_lap
 
@@ -90,13 +90,23 @@ class Card(tk.Canvas):
 
 
 class BestCard(Card):
+    COLUMNS = (18, 126, 168, 232, 300)  # left edge of each setup value; ends before the checkers
+
     def __init__(self, parent, num_font):
-        super().__init__(parent, height=134, fill=SKY, checker=True)
+        super().__init__(parent, height=184, fill=SKY, checker=True)
         self.label = self.create_text(18, 18, anchor="w", text="서킷 전체 베스트", fill=INK, font=(UI, 9, "bold"))
         self.lap = self.create_text(16, 64, anchor="w", text="-:--.---", fill=INK, font=(num_font, 40, "bold"))
-        self.note = self.create_text(18, 112, anchor="w", text="", fill=INK, font=(UI, 9))
+        self.setup = [(self.create_text(x, 108, anchor="w", text="", fill=INK, font=(UI, 8)),
+                       self.create_text(x, 129, anchor="w", text="", fill=INK, font=(num_font, 13, "bold"))) for x in self.COLUMNS]
+        self.note = self.create_text(18, 162, anchor="w", text="", fill=INK, font=(UI, 9))
         self.badge_bg = self.create_rectangle(0, 0, 0, 0, fill=INK, outline=INK, state="hidden")
         self.badge = self.create_text(0, 68, anchor="w", text="", fill=SKY, font=(UI, 10, "bold"))
+
+    def show_setup(self, labels: list, values: dict):
+        for i, (label, value) in enumerate(self.setup):
+            name = labels[i] if i < len(labels) else ""
+            self.set(label, text=name)
+            self.set(value, text=(values.get(name) or "-") if name else "")
 
     def _badge_box(self):
         if not self.itemcget(self.badge, "text"):
@@ -183,8 +193,8 @@ class App:
         self.root = tk.Tk()
         self.root.report_callback_exception = lambda *exc: log.error("UI error", exc_info=exc)
         self.root.title(cfg.APP_TITLE)
-        self.root.geometry("520x640")
-        self.root.minsize(460, 560)
+        self.root.geometry("520x690")
+        self.root.minsize(460, 610)
         self.root.configure(bg=BG)
         self.root.protocol("WM_DELETE_WINDOW", self.hide)
         try:
@@ -443,13 +453,19 @@ class App:
         if mine and (sheet_best is None or mine < sheet_best):
             pass  # a lap driven after we asked is faster than this answer
         elif sheet_best:
-            self.best = {"state": "ok", "best": sheet_best, "grade": res.get("grade") or "", "time": res.get("time") or ""}
+            self.best = {"state": "ok", "best": sheet_best, "grade": res.get("grade") or "", "time": res.get("time") or "",
+                         "setup": res.get("setup") or self._known_setup(sheet_best)}
         else:
             self.best = {"state": "none"}
         self.best["ref"] = float(res["ref"]) if res.get("ref") else None
         self._render()
 
-    def _set_best_from_sheet(self, item, lap, grade, when):
+    def _known_setup(self, lap) -> dict:
+        """The setup already on show, if it belongs to this very lap (an older sheet code doesn't send it)."""
+        known = self._best_lap()
+        return (self.best.get("setup") or {}) if known and abs(known - lap) < 0.0005 else {}
+
+    def _set_best_from_sheet(self, item, lap, grade, when, setup):
         key = (item.get("game"), item.get("circuit"), item.get("car"))
         if key != self.best_key or not lap:
             return
@@ -457,7 +473,8 @@ class App:
         if known and known < float(lap) - 0.0005:
             return  # a faster lap is already on its way to the sheet
         self._best_changed = True
-        self.best = {"state": "ok", "best": float(lap), "grade": grade or "", "time": when or "", "ref": self.best.get("ref")}
+        self.best = {"state": "ok", "best": float(lap), "grade": grade or "", "time": when or "",
+                     "setup": setup or self._known_setup(float(lap)), "ref": self.best.get("ref")}
 
     def _grade(self, sec, stored: str = "") -> str:
         """Grade from the live reference lap (LMU) or, failing that, what the sheet stored."""
@@ -487,6 +504,7 @@ class App:
             self.v_track.set("게임을 기다리는 중")
             self.v_car.set("LMU 또는 오토모빌리스타2를 실행하면 자동으로 연결돼요")
             self.best_card.show("-:--.---", "서킷에 들어가면 이 차량의 최고 기록이 보여요", "")
+            self.best_card.show_setup([], {})
             self.session_card.show("-:--.---", "", "", MUTED)
             return
         self.dot.itemconfigure(self.dot_item, fill=SKY)
@@ -496,6 +514,7 @@ class App:
             self.v_track.set("메뉴 / 차고에 있어요")
             self.v_car.set("서킷에 들어가면 기록을 시작해요")
             self.best_card.show("-:--.---", "", "")
+            self.best_card.show_setup([], {})
             self.session_card.show("-:--.---", "", "", MUTED)
             return
         self.v_track.set(st.circuit)
@@ -508,6 +527,7 @@ class App:
             "nourl": "저장할 곳을 정하면 보여요",
             "error": "기록을 불러오지 못했어요",
         }
+        self.best_card.show_setup(setup_labels(st.game), b.get("setup") or {})
         if b.get("state") == "ok":
             self.best_card.show(fmt_lap(b["best"]), f"{b['time']} 기록" if b.get("time") else "", self._grade(b["best"], b.get("grade", "")))
         else:
@@ -543,11 +563,11 @@ class App:
             self._play(pb)
             if pb:
                 self._best_changed = True
-                self.best = dict(self.best, best=rec.lap, grade="", time=now_text())
+                self.best = dict(self.best, best=rec.lap, grade="", time=now_text(), setup=setup_values(rec.fields))
         elif state == "none":
             self._play(True)
             self._best_changed = True
-            self.best = {"state": "ok", "best": rec.lap, "grade": "", "time": now_text(), "ref": self.best.get("ref")}
+            self.best = {"state": "ok", "best": rec.lap, "grade": "", "time": now_text(), "setup": setup_values(rec.fields), "ref": self.best.get("ref")}
         else:
             # sheet record not known yet: ring now, and celebrate later if the sheet says it was one
             self._play(False)
@@ -630,19 +650,19 @@ class App:
                              right=("NEW", "good"))
             if res.get("newCar"):
                 self.add_log((f"새 차량 탭을 만들었어요: {res.get('car')}", "muted"))
-            self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
+            self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"), setup_values(item.get("fields") or {}))
             self.notify("개인 신기록 저장", f"{lap}  {res.get('circuit')} / {res.get('car')}")
             self._play_after_upload(item, True)
         elif already_saved(item, res):
             # our own earlier try was saved, only its answer got lost
             self.add_log("기록 저장 ", (lap, "hl"))
-            self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"))
+            self._set_best_from_sheet(item, item.get("lap"), res.get("grade"), res.get("time"), setup_values(item.get("fields") or {}))
             self._play_after_upload(item, True)
         else:
             self._play_after_upload(item, False)
             text = "저장된 기록과 같은 랩타임이에요 " if same_lap(item, res) else "저장된 기록이 더 빨라서 그대로 둬요 "
             self.add_log((text, "muted"), (fmt_lap(res.get("prev")), "num"))
-            self._set_best_from_sheet(item, res.get("prev"), res.get("grade"), res.get("time"))
+            self._set_best_from_sheet(item, res.get("prev"), res.get("grade"), res.get("time"), res.get("setup"))
         self._render()
 
     def _play(self, pb: bool):
