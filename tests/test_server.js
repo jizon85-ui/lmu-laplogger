@@ -23,11 +23,17 @@ class Sheet {
     const range = {
       getValues: get, getDisplayValues: () => get().map((x) => x.map(String)),
       setValues: (v) => { set(v); return range; }, setValue: (v) => { set([[v]]); return range; },
+      getBackgrounds: () => get().map((x) => x.map(() => '#7f6000')), createFilter: () => { this.filter = [r, c, h, w].join(); },
       setNumberFormat: () => range, setBorder: () => range, clearContent: () => { set(get().map((x) => x.map(() => ''))); return range; },
     };
+    ['setFontSize', 'setFontWeight', 'setFontColor', 'setBackgrounds', 'setHorizontalAlignment', 'setVerticalAlignment', 'setWrap'].forEach((k) => { range[k] = () => range; });
     return range;
   }
+  getParent() { return this.parent; }
+  getFilter() { return this.filter || null; }
+  getMaxColumns() { return 99; }
 }
+['setColumnWidth', 'setColumnWidths', 'setFrozenRows', 'setFrozenColumns'].forEach((k) => { Sheet.prototype[k] = function () {}; });
 
 function server({ lmu, ams2, alias, secret = '__SECRET__', props = { SECRET: 'pw' }, csvOk = true } = {}) {
   const head = [['', '', '', '', '', '', '', '타이어', '내 칸'], ['서킷', '클래스', '차량', '베스트랩', '등급', '기록일시', '세션', '공기압 앞', '메모']];
@@ -36,7 +42,8 @@ function server({ lmu, ams2, alias, secret = '__SECRET__', props = { SECRET: 'pw
     '이름 바꾸기': new Sheet([['게임', '종류', '게임 속 이름', '시트에 쓸 이름']].concat(alias || [])),
   };
   const other = { 오모빌2: new Sheet(head.concat(ams2 || [])) };
-  const file = (t) => ({ getSheetByName: (n) => t[n] || null, getName: () => 'f', getUrl: () => 'https://x' });
+  const file = (t) => ({ getSheetByName: (n) => { if (t[n]) t[n].parent = file(t); return t[n] || null; }, getSheets: () => Object.values(t),
+    insertSheet: (n) => { const x = new Sheet([[]]); x.getLastColumn = () => Math.max(0, ...x.g.map((y) => y.length)); return (t[n] = x); }, getName: () => 'f', getUrl: () => 'https://x' });
   const cache = {}, stats = { fetches: 0, locks: 0 };
   const w = (s) => s.split(',');
   const csv = [w(',,,,L M G T 3'), w(',Track,Patch,Class avgW,~100%')]
@@ -67,7 +74,7 @@ const row = (circuit, car, lap, extra) => Object.assign([circuit, 'LMGT3', car, 
 
 // --- password
 let s = server({ secret: 'pw', props: {} });
-check(s.post({ action: 'ping' }).version === 5 && s.props.SECRET === 'pw', 'password in the code is remembered');
+check(s.post({ action: 'ping' }).version === 6 && s.props.SECRET === 'pw', 'password in the code is remembered');
 check(server().post({ action: 'ping' }).ok, 'pasted code without a password uses the remembered one');
 check(!server({ props: {} }).post({ action: 'ping', secret: '__SECRET__' }).ok, 'unset password refuses everyone');
 check(!server().post({ action: 'ping', secret: 'no' }).ok, 'wrong password refused');
@@ -94,6 +101,35 @@ check(s.post(rec({ circuit: 'Sebring International Raceway' })).updated, 'new ci
 s = server({ lmu: [row('Fuji Speedway', 'BMW M4', '1:42.000'), row('Spa', 'BMW M4', '2:20.000')] });
 r = s.post(rec({ car: 'Ferrari 296 LMGT3' }));
 check(r.newCar && s.tabs.LMU.g[3][2] === 'Ferrari 296 LMGT3' && s.tabs.LMU.g[4][0] === 'Spa', 'new car goes under its circuit');
+
+// --- history of the records
+{
+  const past = (x, n = 'LMU 이력') => x.tabs[n] ? x.tabs[n].g.slice(0, x.tabs[n].getLastRow()).map((l) => l.map(String)) : [];
+  const known = ['타이어|공기압 앞'];
+  let x = server({ lmu: [row('Fuji Speedway', 'BMW M4', '1:42.000')] });
+  x.post(rec({ lap: 103, known }));
+  check(!x.tabs['LMU 이력'], 'a slower lap leaves no history');
+  x.post(rec({ fields: { '공기압 앞': '200' }, known }));
+  let h = past(x);
+  check(h[0].join() === '이력,,,,,,,,타이어' && h[1].join() === '기록일시,서킷,클래스,차량,랩타임,단축(초),등급,세션,공기압 앞', 'the history tab is made, without own note columns');
+  check(h.length === 4 && h[2].join() === 't1,Fuji Speedway,LMGT3,BMW M4,1:42.000,,D2,,190' && h[3].join() === 't2,Fuji Speedway,LMGT3,BMW M4,1:41.500,0.500,D2,,200', 'the replaced record is kept with its setup, then the new one');
+  x.post(rec({ lap: 101, time: 't3', known }));
+  h = past(x);
+  check(h.length === 5 && h[4].slice(0, 6).join() === 't3,Fuji Speedway,LMGT3,BMW M4,1:41.000,0.500', 'the next one adds one row');
+  x.tabs.LMU.g[2][3] = '1:42.000';  // as if the record row had not been written
+  x.post(rec({ lap: 101, time: 't3', known }));
+  check(past(x).length === 5, 'a lap sent again is not listed twice');
+  x.post(rec({ car: 'Ferrari 296 LMGT3', lap: 102, known }));
+  check(past(x).length === 6 && past(x)[5][3] === 'Ferrari 296 LMGT3' && past(x)[5][5] === '', 'a first lap is listed too');
+  x.tabs['LMU 이력'].max = 6;
+  check(x.post(rec({ lap: 100.5, known })).updated && past(x).length === 7, 'a full history grows');
+  x.tabs['LMU 이력'] = new Sheet([['내 메모'], ['x']]);
+  check(x.post(rec({ lap: 100.4, known })).updated && x.tabs.LMU.g[2][3] === '1:40.400' && past(x).length === 2, 'another table under that name is left alone and the lap is still saved');
+  x = server({ ams2: [row('Spa', 'F-Trainer', '1:42.000')] });
+  x.post(rec({ game: 'AMS2', circuit: 'Spa', car: 'F-Trainer' }));
+  x.tabs = x.other;
+  check(past(x, '오모빌2 이력').length === 4, 'AMS2 history goes into the AMS2 file');
+}
 
 // --- setup values for the app window
 {
@@ -236,6 +272,8 @@ check(listed('Monza Curva Grande Circuit') === 'Monza Curva Grande Circuit' && l
       getLastColumn() { return this.used(1); }
       getMaxColumns() { return this.cols; }
       getMaxRows() { return this.rows; }
+      getParent() { return ss; }
+      getFilter() { return this.filter || null; }
       getFrozenRows() { return this.frozen; }
       setFrozenRows(n) { wrote(this.name, 'setFrozenRows'); this.frozen = n; }
       insertColumnsAfter(_, n) { wrote(this.name, 'insertColumnsAfter'); this.cols += n; }
@@ -259,9 +297,10 @@ check(listed('Monza Curva Grande Circuit') === 'Monza Curva Grande Circuit' && l
           setValues: (v) => { wrote(this.name, 'setValues'); if (v.length !== h || v.some((x) => x.length !== width)) throw new Error('size'); put(v); return range; },
           setValue: (v) => { wrote(this.name, 'setValue'); put([[v]]); return range; },
           clearContent: () => { wrote(this.name, 'clearContent'); put(read(() => '')); return range; },
+          getBackgrounds: () => read(() => '#1f3864'), createFilter: () => { wrote(this.name, 'createFilter'); this.filter = {}; },
           merge: () => { wrote(this.name, 'merge'); this.merges.push(`${r},${c},${h},${width}`); return range; },
         };
-        ['setNumberFormat', 'setFontSize', 'setFontWeight', 'setFontColor', 'setBackground', 'setHorizontalAlignment', 'setVerticalAlignment', 'setWrap', 'setBorder']
+        ['setNumberFormat', 'setFontSize', 'setFontWeight', 'setFontColor', 'setBackground', 'setBackgrounds', 'setHorizontalAlignment', 'setVerticalAlignment', 'setWrap', 'setBorder']
           .forEach((k) => { range[k] = () => { wrote(this.name, k); return range; }; });
         return range;
       }
@@ -307,6 +346,11 @@ check(listed('Monza Curva Grande Circuit') === 'Monza Curva Grande Circuit' && l
   check(w.writes === fresh && w.shape() === clean, 'asking again changes nothing');
   delete w.props.READY; w.ping();
   check(w.writes === fresh && w.shape() === clean && w.props.READY === '2', 'even when the mark is lost, finished tabs are not written again');
+
+  w = world(); w.lap({ fields: { '전자장비(차고)|TC': '5' } }); w.lap({ lap: 101, time: 't3' });
+  const hist = w.tab('LMU 이력');
+  check(hist && hist.getLastRow() === 4 && hist.text(1, 9)[8] === '주행 중(휠 조작)' && hist.text(2, 62).every(String) && hist.text(3, 62).includes('5') && hist.text(4, 6).join() === 't3,Fuji (chicane),GT3,BMW M4 LMGT3,1:41.000,0.500' && hist.filter,
+    'a new sheet gets its history with every setup column');
 
   // the reported case: the tab is made, then its first write fails
   [['LMU', 'setNumberFormat'], ['LMU', 'setValues'], ['오모빌2', 'setNumberFormat'], ['이름 바꾸기', 'setValues'], ['트랙 목록', 'setValues']].forEach(([tab, what]) => {

@@ -115,11 +115,25 @@ for kw in (dict(action="best"), dict(fields=live), dict(action="best"), dict(lap
     check(a == b, "same answer as the Excel file: " + ", ".join(f"{k}={v}" for k, v in kw.items() if k != "fields"))
 import openpyxl  # noqa: E402
 
-for tab in ("LMU", "오모빌2", "이름 바꾸기"):
-    want = [["" if v is None else str(v) for v in row] for row in openpyxl.load_workbook(XL)[tab].iter_rows(values_only=True)]
+for tab in ("LMU", "오모빌2", "이름 바꾸기", "LMU 이력", "오모빌2 이력"):
+    want = [[filestore._shown(c) for c in row] for row in openpyxl.load_workbook(XL)[tab].iter_rows()]
     got = [r + [""] * (len(want[0]) - len(r)) for r in grid(tab)]
     check(got == want, f"and the same '{tab}' table")
 check(ask(fields=live, lap=100.9)["updated"] and ask(action="best")["setup"]["Bias"] == "49.0 : 51.0" and ask(action="best")["grade"] == "D1", "grade and setup come with the best lap")
+
+# --- history
+past = lambda: next(t for t in g.files[S1]["tabs"] if t.props["title"] == "LMU 이력")  # noqa: E731
+check(past().grid()[-1][:7] == ["t1", "Fuji (chicane)", "GT3", "BMW M4 LMGT3", "1:40.900", "0.100", "D1"] and past().filter["startRowIndex"] == 1, "each record is added to the history")
+size = len(past().grid())
+past().props["gridProperties"]["rowCount"] = size
+check(ask(lap=100.8)["updated"] and len(past().grid()) == size + 1, "a full history grows")
+g.files[S1]["tabs"].remove(past())
+check(ask(lap=100.7)["updated"] and [x[4] for x in past().grid()[2:]] == ["1:40.800", "1:40.700"], "a deleted history starts again, with the record being replaced")
+real_past = gsheets._history_requests
+gsheets._history_requests = lambda *a: [{"deleteSheet": {"sheetId": -5}}]
+check(ask(lap=100.6)["updated"] and ask(action="best")["best"] == 100.6, "a history Google refuses doesn't keep the lap from being saved")
+gsheets._history_requests = real_past
+check(ask(lap=100.5)["updated"] and [x[4] for x in past().grid()[2:]][-2:] == ["1:40.600", "1:40.500"], "and the missing row is added with the next record")
 
 # --- car tabs
 names = [t.props["title"] for t in g.files[S1]["tabs"]]
@@ -211,6 +225,7 @@ check(error_of(ask, lap=98.0, time="t9") is not None, "the answer to a save got 
 r = ask(lap=98.0, time="t9")
 check(not r["updated"] and sheets.already_saved({"lap": 98.0, "time": "t9"}, r) and sum(x[2:3] == ["BMW M4 LMGT3"] and x[0] == "Fuji (chicane)" for x in grid("LMU")) == 1,
       "sending it again finds it saved, without a second row")
+check(sum(x[4] == "1:38.000" for x in past().grid()) == 1, "nor a second one in the history")
 g.after = []
 for code, reason, text in ((429, "rateLimitExceeded", "몰렸어요"), (403, "userRateLimitExceeded", "몰렸어요"), (403, "accessNotConfigured", "설정에 문제"), (500, "", "500"), (404, "notFound", "찾을 수 없어요")):
     g.fail = [once("GET", Refuse(code, "", reason))]

@@ -261,6 +261,9 @@ class FakeGoogle:
         assert a["fields"] and all(f.startswith("userEnteredFormat.") for f in a["fields"].split(","))
         self.area(tabs, a["range"]).looks.append(a)
 
+    def do_setBasicFilter(self, tabs, a):
+        self.area(tabs, a["filter"]["range"]).filter = a["filter"]["range"]
+
     def do_updateBorders(self, tabs, a):
         self.area(tabs, a["range"])
 
