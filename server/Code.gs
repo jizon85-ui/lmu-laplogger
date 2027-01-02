@@ -1,9 +1,10 @@
 /**
- * 레이싱 랩타임 자동 기록기 (LMU · 오토모빌리스타2) — 구글시트 연결용 Apps Script v4
+ * 레이싱 랩타임 자동 기록기 (LMU · 오토모빌리스타2) — 구글시트 연결용 Apps Script v6
  *
  * - LMU 기록: 이 파일의 'LMU' 탭 (서킷 + 차량 한 줄). 차량별 탭은 차량탭.gs 가 자동으로 만들어 줌
  * - 오모빌2 기록: 별도 파일(AMS2_FILE_ID)의 '오모빌2' 탭. AMS2_FILE_ID 가 비어 있으면 이 파일의 '오모빌2' 탭
  * - 더 빠른 기록일 때만 그 줄 전체(랩타임 + 세팅)를 바꿈
+ * - 기록이 바뀔 때마다 같은 파일의 'LMU 이력' / '오모빌2 이력' 탭에 한 줄씩 쌓음 (탭은 자동으로 만들어짐)
  * - '이름 바꾸기' 탭: 게임 속 서킷/차량 이름 → 시트 이름 연결
  * - LMU 등급: 공개 'LMU laptimes spreadsheet'(REF_CSV_URL)의 ~100% 랩을 실시간으로 읽어 기준으로 씀 (100% = D1, 101% = D2 …)
  *   서킷 이름이 안 맞으면 '이름 바꾸기' 탭에 종류 '기준 서킷' 줄이 생기니 오른쪽 칸에 기준 시트의 서킷 이름을 적으면 됨
@@ -16,7 +17,7 @@
  * 배포: 저장 → [배포] → [배포 관리] → 연필 → 버전 '새 버전' → [배포]  (웹 앱 / 실행: 나 / 액세스: 모든 사용자)
  */
 const SECRET = '__SECRET__';
-const VERSION = 5;  // 앱(config.py 의 SERVER_VERSION)이 옛 코드인지 알아보는 번호
+const VERSION = 6;  // 앱(config.py 의 SERVER_VERSION)이 옛 코드인지 알아보는 번호
 // 오모빌2 기록을 따로 두는 파일. 비우면 이 시트의 '오모빌2' 탭에 저장 (다른 사람에게 주는 코드는 비워서 만듦)
 const AMS2_FILE_ID = '1IQQxOaHezNY6dgQAea2slIuzn-ag1iqn21VS4Sk3Pdg';
 const ALIAS_SHEET = '이름 바꾸기';
@@ -635,6 +636,7 @@ function record_(p) {
     };
   }
 
+  const old = r;
   let newCar = false, rowNum, cls = p.cls || '';
   if (!r) {
     newCar = !rows.some(function (x) { return norm_(x.car) === norm_(k.car); });
@@ -680,6 +682,12 @@ function record_(p) {
     }
     values.push(v == null ? '' : v);
   }
+  // 줄을 바꾸기 전에 이력부터 남김. 이력 탭에 문제가 있어도 기록은 저장함
+  try {
+    addHistory_(sh, L, k, known, sec, cls, values, old, prev);
+  } catch (e) {
+    console.warn('이력 남기기 실패: ' + e);
+  }
   // null 인 칸(서킷, 클래스, 차량, 메모)은 건드리지 않고 나머지만 씀
   let start = 0;
   while (start < values.length) {
@@ -701,6 +709,79 @@ function record_(p) {
     ok: true, updated: true, prev: prev, lap: sec, circuit: k.circuit, car: k.car, newCar: newCar, row: rowNum,
     grade: cG >= 0 ? values[cG] : '', time: cT >= 0 ? values[cT] : ''
   };
+}
+
+/* ---------- 갱신 이력 ---------- */
+
+const HISTORY_TABS = { LMU: 'LMU 이력', AMS2: '오모빌2 이력' };
+const HISTORY_HEADS = ['기록일시', '서킷', '클래스', '차량', '랩타임', '단축(초)', '등급', '세션'];
+const HISTORY_WIDTHS = [120, 210, 90, 190, 85, 70, 50, 100];
+
+/** 새 기록을 이력 탭 맨 아래에 추가. 바뀌는 옛 기록(old)이 이력에 없으면 그 줄도 먼저 넣음. values 는 새 기록의 칸별 값 */
+function addHistory_(src, L, k, known, sec, cls, values, old, prev) {
+  const base = ['서킷', '클래스', '차량', '베스트랩', '등급', '기록일시', '세션'];
+  const mine = [];  // 이력에 같이 남길 세팅 칸 (직접 만든 메모 칸은 빼고)
+  L.heads.forEach(function (h, c) {
+    const key = L.groups[c] + '|' + h;
+    if (h && base.indexOf(h) < 0 && (!known || known.indexOf(key) >= 0 || known.indexOf(h) >= 0)) mine.push({ c: c, key: key });
+  });
+  function line(lap, circuit, cls, car, gain, cells) {
+    const at = function (h) { const c = L.col(h); return c >= 0 && cells[c] != null ? cells[c] : ''; };
+    const o = { '기록일시': at('기록일시'), '서킷': circuit, '클래스': cls, '차량': car, '랩타임': fmtLap_(lap), '단축(초)': gain, '등급': at('등급'), '세션': at('세션') };
+    mine.forEach(function (m) { o[m.key] = cells[m.c] == null ? '' : cells[m.c]; });
+    return { lap: lap, o: o };
+  }
+  const lines = [];
+  if (old && prev) lines.push(line(prev, old.circuit, old.cls, old.car, '', old.disp));
+  lines.push(line(sec, k.circuit, cls, k.car, prev ? (prev - sec).toFixed(3) : '', values));
+
+  const ss = src.getParent();
+  let sh = ss.getSheetByName(HISTORY_TABS[k.game]);
+  if (!sh) sh = ss.insertSheet(HISTORY_TABS[k.game], ss.getSheets().length);
+  if (sh.getLastRow() === 0) fillHistoryTab_(sh, src, L, mine);  // 새 탭, 또는 만들다 만 빈 탭
+  const H = layout_(sh), keys = [];
+  H.heads.forEach(function (h, c) {
+    keys.push(!h ? '' : HISTORY_HEADS.indexOf(h) >= 0 && keys.indexOf(h) < 0 ? h : H.groups[c] + '|' + h);
+  });
+  const cC = keys.indexOf('서킷'), cV = keys.indexOf('차량'), cL = keys.indexOf('랩타임');
+  if (cC < 0 || cV < 0 || cL < 0) throw new Error("'" + HISTORY_TABS[k.game] + "' 탭에 서킷, 차량, 랩타임 칸이 없음");
+  const last = Math.max(sh.getLastRow(), 2);
+  const have = last < 3 ? [] : sh.getRange(3, 1, last - 2, keys.length).getDisplayValues().filter(function (d) {
+    return norm_(d[cC]) === norm_(k.circuit) && norm_(d[cV]) === norm_(k.car);
+  }).map(function (d) { return toSec_(d[cL]); });
+  const rows = lines.filter(function (x) {
+    return !have.some(function (t) { return t && Math.abs(t - x.lap) < 0.0006; });  // 다시 보낸 랩은 두 번 적지 않음
+  }).map(function (x) { return keys.map(function (key) { return String(key && x.o[key] != null ? x.o[key] : ''); }); });
+  if (!rows.length) return;
+  if (last + rows.length > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 200);
+  sh.getRange(last + 1, 1, rows.length, keys.length).setNumberFormat('@').setValues(rows);
+}
+
+function fillHistoryTab_(sh, src, L, mine) {
+  const n = HISTORY_HEADS.length + mine.length;
+  const top = HISTORY_HEADS.map(function (_, i) { return i ? '' : '이력'; });
+  const colours = HISTORY_HEADS.map(function () { return '#1f3864'; });
+  const from = src.getRange(1, 1, 1, L.lastCol).getBackgrounds()[0];
+  let group = null;
+  mine.forEach(function (m) {
+    const g = L.groups[m.c];
+    top.push(g === group ? '' : g);
+    if (g !== group) colours.push(from[m.c]); else colours.push(colours[colours.length - 1]);
+    group = g;
+  });
+  if (sh.getMaxColumns() < n) sh.insertColumnsAfter(sh.getMaxColumns(), n - sh.getMaxColumns());
+  const body = sh.getMaxRows() - 2;
+  sh.getRange(3, 1, body, n).setNumberFormat('@').setFontSize(9).setHorizontalAlignment('center').setVerticalAlignment('middle');
+  [2, 4].forEach(function (c) { sh.getRange(3, c, body, 1).setHorizontalAlignment('left'); });
+  sh.getRange(3, 5, body, 1).setFontWeight('bold');
+  sh.setColumnWidths(1, n, 100);
+  HISTORY_WIDTHS.forEach(function (w, i) { sh.setColumnWidth(i + 1, w); });
+  sh.getRange(1, 1, 2, n).setValues([top, HISTORY_HEADS.concat(mine.map(function (m) { return L.heads[m.c]; }))])
+    .setBackgrounds([colours, colours]).setFontColor('#ffffff').setFontWeight('bold')
+    .setHorizontalAlignment('center').setVerticalAlignment('middle').setWrap(true);
+  sh.setFrozenRows(2);
+  sh.setFrozenColumns(6);
+  if (!sh.getFilter()) sh.getRange(2, 1, sh.getMaxRows() - 1, n).createFilter();
 }
 
 /* ---------- 한 번만 실행: 탭 준비 ---------- */

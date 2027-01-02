@@ -18,8 +18,8 @@ import urllib.request
 from . import google_auth as auth
 from .config import SERVER_VERSION
 from .filestore import CAR_TITLE, NewRecord, Table, best_answer, reference
-from .sheet_format import (ALIAS_HEAD, ALIAS_TAB, AMS2_GROUPS, AMS2_TAB, BASE, LMU_GROUPS, LMU_TAB, TRACK_HEAD, TRACK_NOTES,
-                           TRACK_TAB, TRACKS, WIDTHS)
+from .sheet_format import (ALIAS_HEAD, ALIAS_TAB, AMS2_GROUPS, AMS2_TAB, BASE, HISTORY_FROZEN, HISTORY_TABS, HISTORY_WIDTHS, LMU_GROUPS,
+                           LMU_TAB, TRACK_HEAD, TRACK_NOTES, TRACK_TAB, TRACKS, WIDTHS)
 from .sheets import SheetError, SheetRejected
 
 log = logging.getLogger(__name__)
@@ -279,19 +279,19 @@ def _head_tab(tab: int, title: str, rows: list, widths: tuple) -> list:
             *(_size(tab, "COLUMNS", c, 1, px) for c, px in enumerate(widths, 1))]
 
 
-def _body(tab: int, row: int, rows: int, n: int) -> list:
+def _body(tab: int, row: int, rows: int, n: int, left=(1, 3), bold=(1, 4)) -> list:
     """The look of record rows, same as in server/시트준비.gs."""
     out = [_look(_area(tab, row, 1, rows, n), number=("TEXT", "@"), size=9, h="CENTER", middle=True)]
-    out += [_look(_area(tab, row, c, rows), h="LEFT") for c in (1, 3)]
-    out += [_look(_area(tab, row, c, rows), bold=True) for c in (1, 4)]
+    out += [_look(_area(tab, row, c, rows), h="LEFT") for c in left]
+    out += [_look(_area(tab, row, c, rows), bold=True) for c in bold]
     return out
 
 
-def _record_tab(tab: int, title: str, groups: list) -> list:
+def _record_tab(tab: int, title: str, groups: list, widths: list = WIDTHS, frozen: int = len(BASE), **body) -> list:
     heads = [h for _, _, hs in groups for h in hs]
     n = len(heads)
-    out = [_add(tab, title, ROWS, n, (2, len(BASE))), *_body(tab, 3, ROWS - 2, n), _size(tab, "COLUMNS", 1, n, 100)]
-    out += [_size(tab, "COLUMNS", c, 1, px) for c, px in enumerate(WIDTHS, 1)]
+    out = [_add(tab, title, ROWS, n, (2, frozen)), *_body(tab, 3, ROWS - 2, n, **body), _size(tab, "COLUMNS", 1, n, 100)]
+    out += [_size(tab, "COLUMNS", c, 1, px) for c, px in enumerate(widths, 1)]
     out.append(_write(tab, 1, 1, [[g if i == 0 else "" for g, _, hs in groups for i in range(len(hs))], heads]))
     c = 1
     for _, colour, hs in groups:
@@ -363,12 +363,13 @@ def _values(google: Google, sheet: str, ranges: list, render: str = "FORMATTED_V
     return [[[str(v) for v in row] for row in x.get("values") or []] for x in res.get("valueRanges") or []]
 
 
-def _read(google: Google, sheet: str, game) -> Book:
+def _read(google: Google, sheet: str, game, history: bool = False) -> Book:
     tabs = _tabs(google, sheet)
     main = AMS2_TAB if game == "AMS2" else LMU_TAB
     if main not in tabs:
         raise SheetRejected(f"구글시트에 '{main}' 탭이 없어요. 설정에서 [다시 연결]을 누르면 다시 만들어요")
-    names = [t for t in (main, ALIAS_TAB, TRACK_TAB) if t in tabs]
+    past = (HISTORY_TABS["AMS2" if game == "AMS2" else "LMU"],) if history else ()
+    names = [t for t in (main, ALIAS_TAB, TRACK_TAB, *past) if t in tabs]
     book = Book(tabs)
     for name, grid in zip(names, _values(google, sheet, [_quoted(t) for t in names])):
         book[name] = Tab(tabs[name], grid)
@@ -385,16 +386,22 @@ def _ping(google: Google, sheet: str) -> dict:
 
 
 def _record(google: Google, sheet: str, p: dict, table: list) -> dict:
-    book = _read(google, sheet, p.get("game"))
+    book = _read(google, sheet, p.get("game"), history=True)
     new = NewRecord(book, p, table, "시트")
-    requests = []
+    requests, past = [], []
     if new.save:
-        requests = _row_requests(new)
+        requests, past = _row_requests(new), _history_requests(book, new)
     if ALIAS_TAB in book and book[ALIAS_TAB].added:  # asks to link an unknown circuit
         rows = _write(0, 1, 1, book[ALIAS_TAB].added, True)["updateCells"]
         requests.append({"appendCells": {"sheetId": book[ALIAS_TAB].id, "rows": rows["rows"], "fields": rows["fields"]}})
     if requests:
-        google.batch(sheet, requests)
+        try:
+            google.batch(sheet, requests + past)
+        except Conflict:  # a history tab in the way must not keep the lap itself from being saved
+            if not past:
+                raise
+            log.warning("history not written")
+            google.batch(sheet, requests)
     if new.save and new.game == "LMU":
         try:
             new.answer["newCar"] = _car_tab(google, sheet, book, new)
@@ -402,6 +409,26 @@ def _record(google: Google, sheet: str, p: dict, table: list) -> dict:
             log.warning("car tab: %s", e)
             new.answer["newCar"] = False
     return new.answer
+
+
+HISTORY_LOOK = {"left": (2, 4), "bold": (5,)}
+
+
+def _history_requests(book: Book, new: NewRecord) -> list:
+    past = new.history
+    if not past.rows:
+        return []
+    n, out = len(past.rows[0]), []
+    if past.ws is None:
+        tab = _new_id({p["sheetId"] for p in book.all.values()})
+        out = _record_tab(tab, past.title, past.groups, HISTORY_WIDTHS, HISTORY_FROZEN, **HISTORY_LOOK)
+        out.append({"setBasicFilter": {"filter": {"range": _area(tab, 2, 1, ROWS - 1, n)}}})
+        book.all[past.title] = {"sheetId": tab, "title": past.title, "index": len(book.all)}
+    else:
+        tab = past.ws.id
+        if past.row + len(past.rows) - 1 > past.ws.rows:
+            out = [{"appendDimension": {"sheetId": tab, "dimension": "ROWS", "length": 200}}, *_body(tab, past.ws.rows + 1, 200, past.ws.cols, **HISTORY_LOOK)]
+    return [*out, _write(tab, past.row, 1, past.rows, True)]
 
 
 def _row_requests(new: NewRecord) -> list:

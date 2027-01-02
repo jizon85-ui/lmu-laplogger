@@ -445,6 +445,24 @@ check(xl(game="AMS2", circuit="Spa", car="Formula Trainer Advanced", lap=90)["pr
 xl(circuit="Moon Base", lap=50)
 check(["LMU", "기준 서킷", "Moon Base", ""] in grid("이름 바꾸기"), "unknown circuit asks to be linked")
 
+past = grid("LMU 이력")
+heads = past[1]
+check(heads[:8] == sheet_format.HISTORY_GROUP[2] and set(heads[8:]) == {h for _, _, hs in sheet_format.LMU_GROUPS[1:] for h in hs}, "the history has the same setup columns")
+fuji = [x for x in past[2:] if x[1] == "Fuji (chicane)" and x[3] == "BMW M4 LMGT3"]
+check([x[:8] for x in fuji] == [["t1", "Fuji (chicane)", "GT3", "BMW M4 LMGT3", "1:41.500", "", "D2", "예선1"], ["t2", "Fuji (chicane)", "GT3", "BMW M4 LMGT3", "1:41.000", 0.5, "D1", "예선1"]],
+      "every record stays in the history, with what it gained")
+check(fuji[0][8] == 4 and fuji[0][heads.index("공기압 앞")] == "136 kPa" and fuji[1][8] == "", "with its own setup")
+check(len(past) == 2 + 6 and len(grid("오모빌2 이력")) == 2 + 2, "one row a record, none for slower laps")
+wb = openpyxl.load_workbook(XL)
+check(wb["LMU 이력"].auto_filter.ref == f"A2:{openpyxl.utils.get_column_letter(len(heads))}8" and wb["LMU 이력"].freeze_panes == "G3", "with filter buttons")
+wb["LMU"]["H3"].value, wb["LMU"]["H3"].number_format = 4.5, "0.00"
+del wb["LMU 이력"]  # a file from before the history
+wb.save(XL)
+xl(lap=100.95, time="t3")
+past = grid("LMU 이력")
+check([x[0] for x in past[2:]] == ["t2", "t3"] and [x[4] for x in past[2:]] == ["1:41.000", "1:40.950"] and openpyxl.load_workbook(XL)["LMU 이력"]["I3"].number_format == "0.00",
+      "a record from before the history is kept when it is replaced")
+
 wb = openpyxl.load_workbook(XL)  # what a user may do to the file
 ws = wb["LMU"]
 ws["D3"], ws["D5"] = datetime.time(0, 1, 40, 900000), "약 1분 38"

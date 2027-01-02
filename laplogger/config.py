@@ -15,7 +15,7 @@ APP_TITLE = "랩타임 자동 기록기" + (" (시험용)" if TEST else "")
 VERSION = "3.2.0"
 FILE = "file:"  # start of a target that is an Excel file
 GSHEET = "gsheet:"  # start of a target that is a Google sheet this app made itself (its id follows)
-SERVER_VERSION = 5  # server/Code.gs ping version this app expects
+SERVER_VERSION = 6  # server/Code.gs ping version this app expects
 
 
 def write_json(path: str, data, indent: int = 1):

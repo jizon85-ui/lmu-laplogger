@@ -33,6 +33,13 @@ AMS2_GROUPS = [
 # pixels of the first columns; the rest are 100
 WIDTHS = [210, 90, 190, 85, 50, 120, 100]
 
+# every record that was ever saved, one a row, oldest first. Made with the first lap; server/Code.gs does the same
+HISTORY_TABS = {"LMU": "LMU 이력", "AMS2": "오모빌2 이력"}
+HISTORY_GROUP = ("이력", "1F3864", ["기록일시", "서킷", "클래스", "차량", "랩타임", "단축(초)", "등급", "세션"])
+HISTORY_WIDTHS = [120, 210, 90, 190, 85, 70, 50, 100]
+HISTORY_FROZEN = 6
+GROUP_COLOURS = {g: colour for g, colour, _ in LMU_GROUPS + AMS2_GROUPS}
+
 ALIAS_HEAD = ["게임 (LMU / AMS2)", "종류 (서킷 / 차량)", "게임 속 이름", "시트에 쓸 이름"]
 TRACK_HEAD = ["기준 시트의 트랙", "차량 탭에 쓰는 이름 (LMU 탭의 서킷 이름과 같아야 함)", "메모"]
 TRACK_NOTES = [

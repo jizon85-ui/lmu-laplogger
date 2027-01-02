@@ -24,8 +24,8 @@ from datetime import time as clock
 
 from .config import SERVER_VERSION, ref_path, write_json
 from .games import fmt_lap, grade_for, now_text, setup_values
-from .sheet_format import (ALIAS_HEAD, ALIAS_TAB, AMS2_GROUPS, AMS2_TAB, BASE, LMU_GROUPS, LMU_TAB, TRACK_HEAD, TRACK_NOTES,
-                           TRACK_TAB, TRACKS, WIDTHS)
+from .sheet_format import (ALIAS_HEAD, ALIAS_TAB, AMS2_GROUPS, AMS2_TAB, BASE, GROUP_COLOURS, HISTORY_FROZEN, HISTORY_GROUP, HISTORY_TABS,
+                           HISTORY_WIDTHS, LMU_GROUPS, LMU_TAB, TRACK_HEAD, TRACK_NOTES, TRACK_TAB, TRACKS, WIDTHS)
 from .sheets import SheetError, SheetRejected
 
 log = logging.getLogger(__name__)
@@ -161,7 +161,7 @@ def _new_book():
     return wb
 
 
-def _record_tab(wb, name: str, groups):
+def _record_tab(wb, name: str, groups, widths=WIDTHS, frozen: int = len(BASE)):
     ws = wb.create_sheet(name)
     c = 1
     for group, colour, heads in groups:
@@ -170,13 +170,14 @@ def _record_tab(wb, name: str, groups):
             ws.cell(2, c + i).value = h
             for r in (1, 2):
                 _apply(ws.cell(r, c + i), style)
-            _width(ws, c + i, WIDTHS[c + i - 1] if c + i <= len(WIDTHS) else 100)
+            _width(ws, c + i, widths[c + i - 1] if c + i <= len(widths) else 100)
         ws.cell(1, c).value = group
         if len(heads) > 1:
             ws.merge_cells(start_row=1, start_column=c, end_row=1, end_column=c + len(heads) - 1)
         c += len(heads)
     ws.row_dimensions[1].height, ws.row_dimensions[2].height = 20, 30
-    ws.freeze_panes = ws.cell(3, len(BASE) + 1)
+    ws.freeze_panes = ws.cell(3, frozen + 1)
+    return ws
 
 
 def _select(wb, title: str):
@@ -604,6 +605,7 @@ class NewRecord:
                 if v in ("", None) and isinstance(known, list) and key not in known and h not in known:
                     continue  # a column of the user's own
             self.values[c] = v
+        self.history = History(wb, t, self, p, r, prev)
         if r:
             return
         c_cls = t.col("클래스")
@@ -614,11 +616,91 @@ class NewRecord:
         self.values[t.col("차량")] = car
 
 
+class History:
+    """The rows this record adds to the history tab: itself, and the record it replaces when that one isn't there yet."""
+
+    def __init__(self, wb, t: Table, new: NewRecord, p: dict, old, prev):
+        self.title = HISTORY_TABS[new.game]
+        self.ws = wb[self.title] if self.title in wb.sheetnames else None
+        known = p.get("known")
+        mine = [(c, g, h) for c, (g, h) in enumerate(zip(t.groups, t.heads), 1)
+                if h and h not in BASE and (not isinstance(known, list) or f"{g}|{h}" in known or h in known)]
+        self.groups = [HISTORY_GROUP]  # the layout of a new tab
+        for _, g, h in mine:
+            if g != self.groups[-1][0] or len(self.groups) == 1:
+                self.groups.append((g, GROUP_COLOURS.get(g, "525252"), []))
+            self.groups[-1][2].append(h)
+
+        def line(lap, circuit, cls, car, base, setup) -> dict:
+            own = dict(zip(HISTORY_GROUP[2], (base("기록일시"), circuit, cls, car, fmt_lap(lap), "", base("등급"), base("세션"))))
+            return {**own, **{f"{g}|{h}": setup(c) for c, g, h in mine}}
+
+        self.lines = []
+        if prev:
+            self.lines.append((prev, line(prev, old["circuit"], old["cls"], old["car"], lambda h: t.shown(old, h),
+                                          lambda c: _shown(t.ws.cell(old["row"], c)))))
+        now = line(new.sec, new.circuit, new.cls, new.car, lambda h: new.values.get(t.col(h), ""), lambda c: new.values.get(c, ""))
+        now["단축(초)"] = f"{prev - new.sec:.3f}" if prev else ""
+        self.lines.append((new.sec, now))
+        self.row, self.rows = 3, []  # where they go, and their texts by column
+        self._place(new)
+
+    def _place(self, new: NewRecord):
+        if self.ws is None:
+            keys = [h if g == HISTORY_GROUP[0] else f"{g}|{h}" for g, _, hs in self.groups for h in hs]
+            have = []
+        else:
+            keys, group = [], ""
+            for c in range(1, self.ws.max_column + 1):
+                group = _text(self.ws.cell(1, c).value) or group
+                h = _text(self.ws.cell(2, c).value)
+                keys.append(h if h in HISTORY_GROUP[2] and h not in keys else f"{group}|{h}" if h else "")
+            if not all(h in keys for h in ("서킷", "차량", "랩타임")):
+                log.warning("history tab '%s' has no circuit, car or lap column; left alone", self.title)
+                return
+            at = [keys.index(h) + 1 for h in ("서킷", "차량", "랩타임")]
+            have = []
+            for r in range(3, self.ws.max_row + 1):
+                if any(_text(self.ws.cell(r, c).value) for c in range(1, len(keys) + 1)):
+                    self.row = r + 1
+                circuit, car, lap = (self.ws.cell(r, c).value for c in at)
+                if norm(circuit) == norm(new.circuit) and norm(car) == norm(new.car):
+                    have.append(to_sec(lap))
+        self.rows = [[line.get(k, "") for k in keys] for lap, line in self.lines
+                     if not any(x and abs(x - lap) < 0.0006 for x in have)]
+
+
+def _shown(cell) -> str:
+    """A value as it is shown; numbers in an Excel file keep their digits."""
+    digits = re.fullmatch(r"0\.(0+)", getattr(cell, "number_format", "") or "")
+    if digits and isinstance(cell.value, (int, float)):
+        return f"{cell.value:.{len(digits.group(1))}f}"
+    return _text(cell.value)
+
+
+def _add_history(wb, history: History):
+    from openpyxl.utils import get_column_letter
+
+    if not history.rows:
+        return
+    ws = history.ws
+    if ws is None:
+        ws = _record_tab(wb, history.title, history.groups, HISTORY_WIDTHS, HISTORY_FROZEN)
+        ws.auto_filter.ref = "A2:A2"  # its real size is set below
+    for r, line in enumerate(history.rows, history.row):
+        for c, v in enumerate(line, 1):
+            _apply(ws.cell(r, c), _style(bold=_text(ws.cell(2, c).value) == "랩타임", h="left" if _text(ws.cell(2, c).value) in ("서킷", "차량") else "center"))
+            _put(ws.cell(r, c), v)
+    if ws.auto_filter.ref:  # the user may have taken it away
+        ws.auto_filter.ref = f"A2:{get_column_letter(len(history.rows[0]))}{history.row + len(history.rows) - 1}"
+
+
 def _record(path: str, p: dict, table: list) -> dict:
     wb = _open(path)
     new = NewRecord(wb, p, table, "파일")
     if not new.save:
         return new.answer
+    _add_history(wb, new.history)
     t = new.table
     if new.row:
         row = new.row["row"]
